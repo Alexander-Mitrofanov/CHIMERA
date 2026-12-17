@@ -145,6 +145,52 @@ def _parse_date(value: object, field_name: str) -> date | None:
         raise ConfigurationError(f"{field_name} must be an ISO date (YYYY-MM-DD)") from exc
 
 
+def _normalize_keys(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve aliases before applying overrides, rejecting ambiguous settings."""
+
+    normalized: dict[str, Any] = {}
+    for key, value in values.items():
+        name = str(key).replace("-", "_")
+        if name in normalized:
+            raise ConfigurationError(f"Duplicate configuration field {name!r} after normalization")
+        normalized[name] = value
+    return normalized
+
+
+def load_toml_mapping(path: Path) -> tuple[dict[str, Any], Path]:
+    """Return normalized settings and the directory of the actual TOML file."""
+
+    path = resolve_config_path(path, base_dir=Path.cwd(), field_name="config")
+    try:
+        with path.open("rb") as handle:
+            document = tomllib.load(handle)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigurationError(f"Cannot read TOML configuration {path}: {exc}") from exc
+    if "benchmark" not in document:
+        return _normalize_keys(document), path.parent
+    if not isinstance(document["benchmark"], dict):
+        raise ConfigurationError("TOML [benchmark] must be a table")
+    extra = sorted(set(document) - {"benchmark"})
+    if extra:
+        raise ConfigurationError(
+            "Put all settings at the TOML root or inside [benchmark]. "
+            f"Unexpected root field(s): {', '.join(extra)}"
+        )
+    return _normalize_keys(document["benchmark"]), path.parent
+
+
+def resolve_config_path(path: Path, *, base_dir: Path, field_name: str) -> Path:
+    """Resolve a configuration path without dereferencing an output symlink."""
+
+    try:
+        absolute = base_dir / path.expanduser()
+        if field_name == "output_dir" and absolute.is_symlink():
+            raise ConfigurationError(f"output_dir must not be a symbolic link: {absolute}")
+        return absolute.resolve()
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise ConfigurationError(f"Cannot resolve {field_name} path {path}: {exc}") from exc
+
+
 def _as_paths(value: object, *, base_dir: Path, field_name: str) -> tuple[Path, ...]:
     if value is None:
         return ()
@@ -158,10 +204,7 @@ def _as_paths(value: object, *, base_dir: Path, field_name: str) -> tuple[Path, 
     for item in values:
         if not isinstance(item, (str, Path)) or (isinstance(item, str) and not item.strip()):
             raise ConfigurationError(f"{field_name} must contain non-empty paths")
-        path = Path(item).expanduser()
-        if not path.is_absolute():
-            path = base_dir / path
-        paths.append(path.resolve())
+        paths.append(resolve_config_path(Path(item), base_dir=base_dir, field_name=field_name))
     if len(set(paths)) != len(paths):
         raise ConfigurationError(f"{field_name} contains the same path more than once")
     return tuple(paths)
@@ -185,7 +228,7 @@ def _as_output_path(value: object, *, base_dir: Path) -> Path:
         or Path(item) == Path()
     ):
         raise ConfigurationError("output_dir must be exactly one non-empty path")
-    return _as_paths(item, base_dir=base_dir, field_name="output_dir")[0]
+    return resolve_config_path(Path(item), base_dir=base_dir, field_name="output_dir")
 
 
 def _parse_fragment_lengths(value: object) -> tuple[int, ...]:
@@ -369,7 +412,7 @@ class BenchmarkConfig:
         Relative paths are resolved from the configuration file's directory.
         """
 
-        raw = {str(key).replace("-", "_"): value for key, value in values.items()}
+        raw = _normalize_keys(values)
         known = {field_.name for field_ in cls.__dataclass_fields__.values()}
         unknown = sorted(set(raw) - known - {"schema_version"})
         if unknown:
@@ -415,15 +458,8 @@ class BenchmarkConfig:
     def from_toml(cls, path: Path) -> Self:
         """Load ``[benchmark]`` from a TOML file with relative path support."""
 
-        try:
-            with path.open("rb") as handle:
-                document = tomllib.load(handle)
-        except (OSError, tomllib.TOMLDecodeError) as exc:
-            raise ConfigurationError(f"Cannot read TOML configuration {path}: {exc}") from exc
-        section = document.get("benchmark", document)
-        if not isinstance(section, Mapping):
-            raise ConfigurationError("TOML [benchmark] must be a table")
-        return cls.from_mapping(section, base_dir=path.parent)
+        values, base_dir = load_toml_mapping(path)
+        return cls.from_mapping(values, base_dir=base_dir)
 
     def as_manifest_dict(self) -> dict[str, Any]:
         """Return a stable JSON-compatible representation for provenance."""

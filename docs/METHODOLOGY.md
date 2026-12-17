@@ -4,12 +4,15 @@
 
 CHIMERA constructs controlled binary sequence datasets for evaluating whether a
 classifier distinguishes virus-derived fragments from host/non-viral fragments
-under increasingly demanding generalization protocols. It provides source
-truth and leakage checks; it does not train or score the classifier.
+under five complementary protocols. CHIMERA generates and validates datasets.
+Training and scoring take place downstream. Labels describe the supplied
+source references. The `host` label denotes the non-viral collection. A
+prediction on a fragment cannot establish a relationship between a virus and
+a host species.
 
 The central design principle is that the unit sampled into train or test should
 match the biological claim. A random fragment result asks whether a model can
-recognize new fragments of already seen genomes. It does not answer whether the
+classify additional draws from already seen genomes. It does not answer whether the
 model recognizes unseen genomes, distant sequence, later releases, or excluded
 taxa. Random record splits can inflate estimates when homologous entities occur
 on both sides, as discussed in a 2024 Nature Methods analysis
@@ -31,7 +34,8 @@ binary `virus` or `host` label, and an optional metadata label must agree. A
 multi-record FASTA always requires an exhaustive metadata table because record
 boundaries alone do not say whether records are independent genomes or grouped
 segments. Without metadata, each accepted single-record FASTA file is treated
-as an independent linear genome.
+as an independent linear genome. A FASTA identifier alone supplies no verified
+accession, so the accession field stays blank in this case.
 
 Sequences are normalized to uppercase ungapped IUPAC DNA. Each contig receives
 a `CHIMERA-CONTIG-SHA256-v2` digest that is strand-invariant and explicitly
@@ -40,27 +44,38 @@ to rotation of the declared origin. The `CHIMERA-GENOME-SHA256-v2` digest treats
 these contig digests as a multiset, so order and names do not create a distinct
 source while duplicate contigs remain significant. A separate
 `CHIMERA-TOPOLOGY-AGNOSTIC-GENOME-SHA256-v1` raw/RC fingerprint audits
-contradictory labels even when topology declarations differ. Exact or
-reverse-complement-equivalent content:
+contradictory labels even when topology declarations differ. A whole-genome
+match across classes under either digest stops generation. By default, a
+same-class duplicate under the topology-aware digest also stops generation.
+With `duplicate_policy = "drop"`, duplicates must agree in taxonomy after
+case folding. CHIMERA retains the representative with the earliest known
+release, breaks ties by genome ID, and records the removed sources.
 
-- cannot occur with contradictory virus/host labels;
-- fails by default when duplicated within one class; or
-- can be deterministically reduced under `duplicate_policy = "drop"`, with the
-  removed source and retained representative recorded.
+Split planning uses the topology-aware digest. If same-class genomes match
+in the raw or reverse-complement audit but have distinct topology-aware
+digests, CHIMERA warns and keeps their groups separate. They can land in
+different partitions even under genome holdout. Check these annotations before
+claiming independence. The raw audit ignores strand but does not rotate
+sequences. Neither whole-genome digest rules out shared contigs, partial
+matches, or matches across different assemblies of the same source.
 
-Split planning groups equivalent content by that digest. This guards exact
-content leakage, not all homology. Related but non-identical sequences require
-the similarity protocol and appropriate external analysis.
+When supplied, metadata must provide exactly one row per sequence, with no
+unused rows. The ambiguous legacy date headings `deposited_at` and `create_date` are
+rejected. CHIMERA checks the calendar format `YYYY-MM-DD` and users must verify
+first-public status upstream. Topology is declared per sequence. Nonempty
+values for a rank and its `tax_` alias must agree after stripping whitespace
+and ignoring case. The primary column supplies the spelling when both occur.
+Grouped segments follow the same comparison at each reported rank. The
+lexicographically first spelling represents the group and the individual
+spellings remain in `sequences.tsv`. An unreported segment rank contributes
+no evidence.
 
-Metadata is sequence-level and exhaustively joined: missing and unused rows are
-errors. The ambiguous legacy date headings `deposited_at` and `create_date` are
-rejected; only a verified first-public `release_date` is accepted. Topology is
-declared per sequence. Grouped segments must agree in taxonomy. When every
-segment has a release date, a grouped genome's public availability is the
-latest of those dates. If any segment lacks a date, the whole group is treated
-as unknown so partial metadata cannot make it appear historically available.
-Additional metadata stays on each sequence; a group-level extra is retained
-only when present with the same value on every segment. Users should retain
+When every segment has a release date, a grouped genome's public availability
+is the latest of those dates. If any segment lacks a date, the whole group is
+treated as unknown so partial metadata cannot make it appear historically available.
+The group accession stays blank unless every segment supplies the same
+accession. Additional metadata stays on each sequence. A group-level extra is
+retained only when present with the same value on every segment. Users should retain
 versioned accession identifiers because GenBank increments the version when a
 sequence changes
 ([NCBI sequence identifiers](https://www.ncbi.nlm.nih.gov/genbank/sequenceids/)).
@@ -76,8 +91,8 @@ eligible start for a fixed length has equal probability. A fragment never
 crosses between contigs.
 
 The configured total `fragments_per_genome` is divided among requested lengths
-as evenly as possible. When division has a remainder, a deterministic semantic
-ranking selects which lengths receive one extra record. In `both` strand mode,
+as evenly as possible. When division has a remainder, a seeded shuffle selects
+which lengths receive one extra record. In `both` strand mode,
 each accepted coordinate is deterministically assigned either its forward
 substring or reverse complement; `forward` emits only the former.
 
@@ -94,6 +109,10 @@ Sampling has a finite attempt budget. Failure to obtain the requested records
 raises an input error instead of silently shortening the dataset. Sampling
 with replacement means identical coordinate or sequence observations are
 possible; they remain separate generated observations with distinct IDs.
+Each active genome contributes the same number of observations, regardless
+of length or abundance. Class proportions in source-level holdouts therefore
+follow source counts after assignments and exclusions. These proportions may
+differ markedly from those in the intended application.
 
 CHIMERA emits exact substrings. It does not reproduce abundance, community
 structure, insert size, quality scores, sequencing errors, chimeric reads, or
@@ -121,13 +140,21 @@ They are not a promise that every future CHIMERA/Python implementation will
 reproduce historical pseudorandom bytes. Archive the version, environment,
 resolved configuration, input hashes, output checksums, and seed.
 
+The suite reuses a common fragment library across protocols. A fragment in
+one training partition can reappear in another protocol's test partition.
+Keep each evaluation separate, including model selection. Pooling protocols
+can introduce exact leakage. In the similarity protocol the candidate,
+strict, and stratum files are overlapping views of the same observations.
+
 ## Random-fragment diagnostic
 
 1. Generate the complete requested fragment set from every genome.
-2. For each genome independently, derive a stable shuffled order.
-3. Choose a test count near `test_fraction`, bounded so train and test are both
-   non-empty.
-4. Semantically shuffle combined output so classes/sources are interleaved.
+2. Derive a stable shuffled order within each genome and length combination.
+3. Multiply each stratum's size by `test_fraction`, round to the nearest
+   integer with halves rounded up, and reserve at least one observation for
+   each partition. With two records per stratum, half must go to test even
+   when the requested fraction is 0.20.
+4. Shuffle combined output in a reproducible order, independently of labels.
 
 No fragment identifier occurs in both partitions. Every source genome occurs in
 both partitions by design. This is a useful diagnostic for data loading,
@@ -145,16 +172,21 @@ sources.
 The validation invariant is zero overlap in fragment ID, user `genome_id`, and
 canonical content hash. This protocol asks whether a classifier recognizes unseen
 source genomes in this sampled collection. It does not enforce a maximum
-homology between different genomes.
+homology between different genomes. Distinct sources can emit identical
+fragments. Inspect `validation.exact_fragment_content_overlap` in `split.json`
+for the number of distinct canonical fragment hashes present on both sides.
+Only the strict similarity protocol requires this count to be zero. All
+protocols reject conflicting labels on the same sampled canonical fragment.
 
 ## Similarity-filtered holdout
 
 ### Candidate proposal
 
-CHIMERA first makes the same kind of label-stratified, content-disjoint genome
-proposal as the genome-holdout protocol. Proposed training genomes remain training. Every proposed test
-genome is a **candidate** and is compared with all training genomes. The
-proposal is independent of input order and similarity values.
+CHIMERA draws a label-stratified, content-disjoint proposal with its own seed.
+It can assign a different set of genomes than the genome-holdout protocol.
+Proposed training genomes stay in training. Each proposed test genome is a
+**candidate** and is compared with all training genomes. The proposal is
+independent of input order and similarity values.
 
 `candidate_test.fasta.gz` and its truth table contain the full proposal. This is
 the denominator for similarity strata and exclusion accounting.
@@ -182,18 +214,23 @@ D = -\frac{1}{k}\log\left(\frac{2J}{1+J}\right),
 When (J=0), the result is “no detectable match,” not a measured identity of
 zero. The lexically smallest training ID breaks an equal-similarity tie. The
 method follows the MinHash/Mash rationale of Ondov et al.
-([DOI 10.1186/s13059-016-0997-x](https://doi.org/10.1186/s13059-016-0997-x)),
-but CHIMERA's implementation and defaults must be evaluated on the intended
-data. Its estimate is not alignment ANI.
+([DOI 10.1186/s13059-016-0997-x](https://doi.org/10.1186/s13059-016-0997-x)).
+Sampling uncertainty can be substantial for small Jaccard values. A finite
+sample may miss a real overlap. Conversely, a shared hash can occur by chance.
+CHIMERA reports a screening estimate without an alignment, a confidence
+interval, or a statistical significance test. Its estimate cannot establish
+alignment ANI or prove the absence of shared sequence.
 
 ### External similarities and strict gate
 
-For decisive publication analysis, an external table is an exact Cartesian
-matrix with one row for every candidate-to-training pair. Every row carries
+An external table must contain exactly one row for every candidate-to-training
+pair. Every row carries
 both genome IDs, `coverage_definition=aligned_fraction_shorter`, and a
-versioned method identifier. A detected pair has fractional similarity and
-aligned coverage. A nondetected pair retains both IDs and leaves both evidence
-fields blank; a half-blank pair is invalid.
+versioned method identifier. The parser can check field syntax and matrix
+completeness. The submitter must verify tool versions, comparable measurements
+across rows, and actual coverage calculations. A detected pair has fractional
+similarity and aligned coverage. A nondetected pair retains both IDs and
+leaves both evidence fields blank. A half-blank pair is invalid.
 
 CHIMERA uses the greatest detected similarity for novelty assignment and
 separately evaluates the strict compound gate against every detected pair. The
@@ -233,6 +270,16 @@ mutually exclusive band. With defaults:
 - `distant_detectable`: measured `[0, 0.30)`;
 - `no_detectable_match`: no detected similarity value.
 
+**Some strata can be empty by construction.** In a union sample of size
+`s`, the smallest positive Jaccard estimate is `1/s`. Two complete sketches
+with at least one shared hash have at most `2s − 1` distinct hashes in their
+union, so their smallest positive Jaccard is `1/(2s − 1)`. Substituting these
+values into the equation above with the defaults `k = 21` and `s = 2000`
+gives minimum detected estimates of about 0.671 and 0.638, respectively.
+Neither reaches the band below 0.30. An empty `distant_detectable` file
+under those settings tells us nothing about the prevalence of distant
+relationships. External measurements have their own detection limits.
+
 These names are benchmark bins, not ranks or biological species definitions.
 MIUViG discusses an operational vOTU boundary of at least 95% ANI over at least
 85% of the shorter sequence
@@ -256,15 +303,20 @@ For an explicit cutoff (t):
 - test: effective release date `> t`;
 - missing: error or explicit exclusion, never implicit training.
 
-The cutoff is inclusive. If omitted, CHIMERA evaluates observed dates and
-stably selects a class-viable cutoff nearest the requested test fraction. This
-is a convenience for exploratory benchmarks; preregistered work should justify
-an explicit date.
+The cutoff is inclusive. If omitted, CHIMERA considers observed dates that
+leave both labels in both partitions. It minimizes the sum of absolute
+deviations from the requested test fraction across labels. The overall
+fraction's deviation and a seeded ranking break ties in that order. This
+uses the full collection, including later records. Preregistered work should
+justify an explicit date.
 
 Exact content groups use the earliest represented public availability to keep a
 later duplicate representation from leaking across the boundary. A segmented
 genome's own date is the latest segment release because all grouped material is
-needed to form that source.
+needed to form that source. The date on a truth row belongs to its source
+segment, so an individual test fragment can come from a segment released
+before the cutoff. Check the genome-level dates in `assignments.tsv` when
+auditing the split.
 
 ### Retrospective caveat
 
@@ -283,11 +335,14 @@ snapshot archive and identifiers before using prospective language.
 
 ## Taxonomic holdout
 
-CHIMERA chooses explicit or stably auto-selected viral values at one metadata
-rank. All viral sources with those values test; remaining represented viral
-taxa train. At least two viral values are required and at least one must remain
-in training. Host sources are assigned independently using a label-stratified
-genome/content-disjoint holdout so both labels are available in train and test.
+CHIMERA holds out viral taxa at one metadata rank. It selects the user-listed
+taxa or chooses `auto_holdout_count` distinct names in a reproducible seeded
+order. All viral sources with those values enter test. Remaining represented
+taxa enter training. Viral sources missing that rank cause an error or an explicit
+exclusion. At least two viral values are required and at least one must remain
+in training. Host sources are assigned independently by genome content group.
+Here `test_fraction` applies only to hosts. The number of viral test records
+depends on the sizes of the selected taxa.
 
 Matching performs whitespace stripping and case-insensitive exact comparison
 on the supplied rank value. It does not consult a taxonomy database, resolve
@@ -333,6 +388,20 @@ bundle. They do not detect:
 Audit the model's entire training provenance, not only CHIMERA partitions.
 
 ## Reproducibility and reporting
+
+### Count observations at the level of the claim
+
+Report test fragments, source genomes, and held-out groups by class, together
+with exclusions and the actual test fraction. For instance, 1,000 test
+fragments from two genomes represent two sampled sources. A confidence
+interval treating all 1,000 fragments as independent replicates can be
+misleading for a claim about unseen genomes. This is a form of
+[pseudoreplication](https://www.nature.com/articles/s41598-020-59384-7).
+For source-level claims, show results by genome and account for clustering
+when quantifying uncertainty. If only one taxon was held out, report the
+result for that taxon and avoid generalizing to all unseen taxa.
+
+### Archive the evidence
 
 The bundle records normalized references, source file hashes, resolved
 configuration, a per-sequence source inventory and normalized source FASTA,

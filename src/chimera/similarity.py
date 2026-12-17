@@ -47,7 +47,8 @@ def format_similarity_value(value: float | int | None) -> str:
     normalized = float(value)
     if not math.isfinite(normalized) or not 0.0 <= normalized <= 1.0:
         raise ValueError("similarity evidence must be finite and within [0, 1]")
-    return repr(normalized)
+    # Signed zero is valid input but the TSV schema has only unsigned fractions.
+    return "0.0" if normalized == 0.0 else repr(normalized)
 
 
 def _canonical_kmer(kmer: str) -> str:
@@ -97,9 +98,9 @@ class SimilarityHit:
 def sketch_genome(genome: Genome, *, k: int = 21, sketch_size: int = 2_000) -> GenomeSketch:
     """Create a canonical, contig-boundary-aware genome sketch."""
 
-    if k < 1:
+    if type(k) is not int or k < 1:
         raise ValueError("k must be positive")
-    if sketch_size < 1:
+    if type(sketch_size) is not int or sketch_size < 1:
         raise ValueError("sketch_size must be positive")
     retained: set[int] = set()
     max_heap: list[int] = []
@@ -166,10 +167,12 @@ def sketch_jaccard(left: GenomeSketch, right: GenomeSketch) -> tuple[float, int]
 def mash_identity(jaccard: float, *, k: int) -> float | None:
     """Convert k-mer Jaccard to a Mash-style identity estimate.
 
-    ``None`` denotes no shared canonical k-mer and is kept distinct from a
+    ``None`` denotes no match in the sketch sample and is kept distinct from a
     measurable identity of zero.
     """
 
+    if type(k) is not int or k < 1:
+        raise ValueError("k must be a positive integer")
     if not 0.0 <= jaccard <= 1.0:
         raise ValueError("jaccard must be between 0 and 1")
     if jaccard == 0.0:

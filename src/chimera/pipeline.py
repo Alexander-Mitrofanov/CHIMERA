@@ -17,8 +17,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import __version__
-from .config import BenchmarkConfig, SplitKind
-from .errors import ConfigurationError, IntegrityError
+from .config import BenchmarkConfig, SplitKind, resolve_config_path
+from .errors import ConfigurationError, IntegrityError, NonviableSplitError
 from .fasta import discover_fasta_files, write_fasta
 from .fragments import derive_seed, generate_fragments, split_fragments_random
 from .models import Contig, Fragment, Genome, Label
@@ -38,10 +38,10 @@ from .output import (
     write_text,
     write_tsv,
 )
-from .provenance import software_content_sha256
+from .provenance import bundle_data_model, software_content_sha256
 from .references import ReferenceCatalog, load_reference_catalog
 from .schema_resources import JSON_SCHEMA_NAMES, load_schema, schema_filename
-from .similarity import format_similarity_value
+from .similarity import format_similarity_value, mash_identity
 from .splits import (
     SplitAssignment,
     SplitPartition,
@@ -113,8 +113,17 @@ class _PreparedBenchmark:
     plans: Mapping[SplitKind, SplitPlan]
 
 
+@dataclass(frozen=True, slots=True)
+class _InputSnapshot:
+    """Files by input channel and the exact bytes covered by the receipts."""
+
+    virus_files: tuple[Path, ...]
+    host_files: tuple[Path, ...]
+    digests: Mapping[Path, str]
+
+
 def _safe_target(target: Path) -> Path:
-    resolved = target.expanduser().resolve()
+    resolved = resolve_config_path(target, base_dir=Path.cwd(), field_name="output_dir")
     home = Path.home().resolve()
     working_directory = Path.cwd().resolve()
     protected = {
@@ -154,10 +163,17 @@ def _require_valid_existing_bundle(target: Path) -> None:
     """Require an exact marker and a fully valid bundle before replacement."""
 
     marker = target / ".chimera-bundle"
-    expected_marker = f"{BUNDLE_SCHEMA}\n"
+    expected_marker = f"{BUNDLE_SCHEMA}\n".encode("ascii")
+    if target.is_symlink() or marker.is_symlink() or not marker.is_file():
+        raise ConfigurationError(
+            f"Refusing to replace unrecognized directory {target}. "
+            "The bundle root must be a directory and .chimera-bundle a regular file, "
+            "both without symbolic links."
+        )
     try:
-        marker_content = marker.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
+        with marker.open("rb") as handle:
+            marker_content = handle.read(len(expected_marker) + 1)
+    except OSError as exc:
         raise ConfigurationError(
             f"Refusing to replace unrecognized directory {target}; "
             "its .chimera-bundle marker is missing or unreadable"
@@ -233,39 +249,40 @@ def _prepare(config: BenchmarkConfig) -> _PreparedBenchmark:
                 f"At least two independent {label.value} genomes are required; "
                 f"found {counts[label]} after integrity filtering"
             )
-    longest_unsupported = [
-        (genome.genome_id, max(contig.length for contig in genome.contigs), length)
-        for genome in catalog.genomes
-        for length in config.fragment_lengths
-        if max(contig.length for contig in genome.contigs) < length
-    ]
-    if longest_unsupported:
-        genome_id, longest, requested = longest_unsupported[0]
-        raise ConfigurationError(
-            f"Genome {genome_id!r} has longest contig {longest} nt and cannot emit "
-            f"{requested}-nt fragments; choose a shorter --fragment-length"
-        )
+    requested = max(config.fragment_lengths)
+    for genome in catalog.genomes:
+        longest = max(contig.length for contig in genome.contigs)
+        if longest < requested:
+            raise ConfigurationError(
+                f"Genome {genome.genome_id!r} has longest contig {longest} nt and cannot emit "
+                f"{requested}-nt fragments; choose a shorter --fragment-length"
+            )
     plans: dict[SplitKind, SplitPlan] = {}
     for kind in config.splits:
         if kind is SplitKind.RANDOM:
             continue
-        plans[kind] = build_split_plan(
-            kind,
-            catalog.genomes,
-            test_fraction=config.test_fraction,
-            seed=derive_seed(config.seed, "split-plan", kind.value),
-            missing_metadata=config.missing_metadata,
-            temporal_cutoff=config.temporal_cutoff,
-            taxonomy_rank=config.taxonomy_rank,
-            holdout_taxa=config.holdout_taxa,
-            auto_holdout_count=config.auto_holdout_count,
-            similarity_k=config.similarity_k,
-            sketch_size=config.sketch_size,
-            max_train_similarity=config.max_train_similarity,
-            min_similarity_coverage=config.min_similarity_coverage,
-            similarity_bands=config.similarity_bands,
-            similarity_table=config.similarity_table,
-        )
+        try:
+            plans[kind] = build_split_plan(
+                kind,
+                catalog.genomes,
+                test_fraction=config.test_fraction,
+                seed=derive_seed(config.seed, "split-plan", kind.value),
+                missing_metadata=config.missing_metadata,
+                temporal_cutoff=config.temporal_cutoff,
+                taxonomy_rank=config.taxonomy_rank,
+                holdout_taxa=config.holdout_taxa,
+                auto_holdout_count=config.auto_holdout_count,
+                similarity_k=config.similarity_k,
+                sketch_size=config.sketch_size,
+                max_train_similarity=config.max_train_similarity,
+                min_similarity_coverage=config.min_similarity_coverage,
+                similarity_bands=config.similarity_bands,
+                similarity_table=config.similarity_table,
+            )
+        except NonviableSplitError as error:
+            raise ConfigurationError(
+                f"{error}. Check the reference inventory, cutoff and exclusions."
+            ) from error
     return _PreparedBenchmark(catalog=catalog, plans=plans)
 
 
@@ -505,15 +522,28 @@ def _write_split(
 
     if kind is SplitKind.RANDOM:
         assignment_rows = _random_assignment_rows(prepared.catalog.genomes)
-        write_tsv(split_dir / "assignments.tsv", assignment_rows, ASSIGNMENT_COLUMNS)
-        all_fragments = generate_fragments(
-            prepared.catalog.genomes,
-            fragment_lengths=config.fragment_lengths,
-            fragments_per_genome=config.fragments_per_genome,
-            seed=derive_seed(config.seed, "fragments", "shared-library-v1"),
-            strand_mode=config.strand_mode,
-            max_ambiguous_fraction=config.max_ambiguous_fraction,
+        active = prepared.catalog.genomes
+    else:
+        assert plan is not None
+        assignment_rows = [_assignment_row(assignment) for assignment in plan.assignments]
+        details = _assignment_details(plan)
+        # Similarity exclusions still appear in the full candidate view.
+        active = tuple(
+            genomes_by_id[item.genome_id]
+            for item in plan.assignments
+            if item.partition is not SplitPartition.EXCLUDED
+            or item.candidate_partition is SplitPartition.TEST
         )
+    write_tsv(split_dir / "assignments.tsv", assignment_rows, ASSIGNMENT_COLUMNS)
+    all_fragments = generate_fragments(
+        active,
+        fragment_lengths=config.fragment_lengths,
+        fragments_per_genome=config.fragments_per_genome,
+        seed=derive_seed(config.seed, "fragments", "shared-library-v1"),
+        strand_mode=config.strand_mode,
+        max_ambiguous_fraction=config.max_ambiguous_fraction,
+    )
+    if plan is None:
         train, test = split_fragments_random(
             all_fragments,
             test_fraction=config.test_fraction,
@@ -521,31 +551,9 @@ def _write_split(
         )
         candidate_test: tuple[Fragment, ...] = ()
     else:
-        assert plan is not None
-        assignment_rows = [_assignment_row(assignment) for assignment in plan.assignments]
-        # The immutable source plan is persisted before sequence generation.
-        write_tsv(split_dir / "assignments.tsv", assignment_rows, ASSIGNMENT_COLUMNS)
-        details = _assignment_details(plan)
-        active_ids = plan.train_ids | plan.test_ids
-        if kind is SplitKind.SIMILARITY:
-            active_ids |= frozenset(
-                assignment.genome_id
-                for assignment in plan.excluded
-                if assignment.candidate_partition is SplitPartition.TEST
-            )
-        active = tuple(genomes_by_id[genome_id] for genome_id in sorted(active_ids))
-        all_fragments = generate_fragments(
-            active,
-            fragment_lengths=config.fragment_lengths,
-            fragments_per_genome=config.fragments_per_genome,
-            seed=derive_seed(config.seed, "fragments", "shared-library-v1"),
-            strand_mode=config.strand_mode,
-            max_ambiguous_fraction=config.max_ambiguous_fraction,
-        )
-        train = tuple(
-            fragment for fragment in all_fragments if fragment.genome_id in plan.train_ids
-        )
-        test = tuple(fragment for fragment in all_fragments if fragment.genome_id in plan.test_ids)
+        train_ids, test_ids = plan.train_ids, plan.test_ids
+        train = tuple(fragment for fragment in all_fragments if fragment.genome_id in train_ids)
+        test = tuple(fragment for fragment in all_fragments if fragment.genome_id in test_ids)
         candidate_ids = {
             assignment.genome_id
             for assignment in plan.assignments
@@ -574,12 +582,11 @@ def _write_split(
         assert plan is not None
         if config.similarity_table is not None:
             try:
-                external_similarity_text = config.similarity_table.read_text(encoding="utf-8")
-            except (OSError, UnicodeError) as error:
+                shutil.copyfile(config.similarity_table, split_dir / "external-similarity.tsv")
+            except OSError as error:
                 raise ConfigurationError(
                     f"Cannot snapshot external similarity table {config.similarity_table}: {error}"
                 ) from error
-            write_text(split_dir / "external-similarity.tsv", external_similarity_text)
         candidate_partitions = {
             assignment.genome_id: assignment.partition.value
             for assignment in plan.assignments
@@ -682,48 +689,115 @@ def _report_markdown(
     prepared: _PreparedBenchmark,
     split_manifests: Mapping[str, Mapping[str, object]],
 ) -> str:
+    counts = Counter(genome.label.value for genome in prepared.catalog.genomes)
     lines = [
         "# CHIMERA benchmark report",
         "",
-        f"Generated with CHIMERA {__version__} and master seed `{config.seed}`.",
-        "All fragment identifiers are opaque; labels and coordinates live only in truth tables.",
+        f"CHIMERA {__version__} used master seed `{config.seed}`.",
+        "Join fragment IDs to the truth tables for labels and coordinates.",
         "",
         "## Reference inventory",
         "",
+        f"Retained **{len(prepared.catalog.genomes)}** source genomes "
+        f"({counts['virus']} virus, {counts['host']} host). "
+        f"Preflight removed **{len(prepared.catalog.exclusions)}** duplicate genomes.",
     ]
-    counts = Counter(genome.label.value for genome in prepared.catalog.genomes)
-    lines.append(
-        f"Validated source genomes: **{len(prepared.catalog.genomes)}** "
-        f"({counts['virus']} virus, {counts['host']} host)."
-    )
-    lines.extend(["", "## Evaluation protocols", ""])
-    descriptions = {
-        SplitKind.RANDOM.value: "Diagnostic only: fragments from every source occur on both sides.",
-        SplitKind.GENOME.value: "Complete source genomes are held out before fragmentation.",
-        SplitKind.SIMILARITY.value: "Genome-disjoint candidates are stratified by train similarity; `test` is strict.",
-        SplitKind.TEMPORAL.value: "Training uses first public release dates on/before the inclusive cutoff.",
-        SplitKind.TAXONOMY.value: "Selected viral taxa are absent from training; host negatives remain genome-disjoint.",
-    }
-    for name, manifest in split_manifests.items():
-        stats = manifest.get("test")
-        if not isinstance(stats, Mapping):
-            raise IntegrityError(f"Split manifest {name!r} lacks test statistics")
-        lines.append(
-            f"- `{name}` — {descriptions[name]} Test records: {stats['records']}; "
-            f"source genomes: {stats['source_genomes']}."
-        )
+    for warning in prepared.catalog.warnings:
+        lines.extend(["", f"**Review input metadata.** {warning}"])
     lines.extend(
         [
             "",
-            "## Interpretation limits",
+            "## Evaluation protocols",
             "",
-            "- Random-fragment performance does not measure unseen-genome generalization.",
-            "- Built-in similarity values are Mash-style MinHash estimates, not universal viral taxonomy boundaries.",
-            "- A temporal run without an archived historical snapshot is retrospective release-date filtering.",
-            "- Taxonomic novelty and sequence novelty are distinct; report both where possible.",
-            "- These are exact synthetic DNA fragments, not empirically calibrated sequencing reads.",
+            "| Protocol | Train genomes | Train records | Test genomes | Test records | Excluded genomes | Shared sequences |",
+            "|---|---:|---:|---:|---:|---:|---:|",
         ]
     )
+    notes: list[str] = []
+    for name, manifest in split_manifests.items():
+        test = manifest.get("test")
+        train = manifest.get("train")
+        checks = manifest.get("validation")
+        if not isinstance(test, Mapping):
+            raise IntegrityError(f"Split manifest {name!r} lacks test statistics")
+        if not isinstance(train, Mapping) or not isinstance(checks, Mapping):
+            raise IntegrityError(f"Split manifest {name!r} lacks training or validation statistics")
+        lines.append(
+            f"| `{name}` | {train['source_genomes']} | {train['records']} | "
+            f"{test['source_genomes']} | {test['records']} | {manifest['excluded_genomes']} | "
+            f"{checks['exact_fragment_content_overlap']} |"
+        )
+        if name == SplitKind.RANDOM.value:
+            notes.append(
+                f"- **Random diagnostic.** Every source contributes to both partitions. "
+                f"{checks['test_fragments_with_coordinate_overlap']} of {test['records']} "
+                "test records overlap a training interval on the same source."
+            )
+        elif name == SplitKind.SIMILARITY.value:
+            candidates = manifest["candidate_test"]
+            if not isinstance(candidates, Mapping):
+                raise IntegrityError("Similarity manifest lacks candidate statistics")
+            notes.append(
+                f"- **Similarity.** The strict test retained {test['source_genomes']} of "
+                f"{candidates['source_genomes']} proposed genomes and {test['records']} of "
+                f"{candidates['records']} candidate records. The strata reuse these candidates."
+            )
+            if config.similarity_table is None:
+                notes.append(
+                    f"- The built-in screen uses k = {config.similarity_k} and up to "
+                    f"{config.sketch_size} hashes per sketch. A missing match means the "
+                    "sample provided no evidence of shared sequence."
+                )
+                # With a shared hash, two complete sketches can have at most
+                # 2s - 1 hashes in their union. A sampled union is smaller.
+                floor = mash_identity(1 / (2 * config.sketch_size - 1), k=config.similarity_k)
+                if floor is not None and floor >= config.similarity_bands.low:
+                    notes.append(
+                        "- The configured sketch and band thresholds leave "
+                        "`distant_detectable` empty by construction."
+                    )
+            else:
+                notes.append(
+                    "- The external table supplies similarity and coverage. Review the method "
+                    "and the full set of comparisons in `similarity_filtered/external-similarity.tsv`."
+                )
+        elif name == SplitKind.TEMPORAL.value:
+            cutoff = prepared.plans[SplitKind.TEMPORAL].parameters["release_date"]
+            notes.append(
+                f"- **Temporal.** Training includes releases through {cutoff}. This retrospective "
+                "split cannot establish what sequence versions were available at that date."
+            )
+        elif name == SplitKind.TAXONOMY.value:
+            plan = prepared.plans[SplitKind.TAXONOMY]
+            held_out = {item.taxon.casefold() for item in plan.test if item.taxon}
+            unit = "value" if len(held_out) == 1 else "values"
+            notes.append(
+                f"- **Taxonomy.** The split held out {len(held_out)} distinct viral "
+                f"`{config.taxonomy_rank}` {unit}. Related sequences may occur in different taxa."
+            )
+    lines.extend(
+        [
+            "",
+            "Shared sequences count distinct fragment sequences found in both train and test, "
+            "including reverse complements. Exclusions count genomes removed within each protocol.",
+            "",
+            *notes,
+            "",
+            "## Interpretation limits",
+            "",
+            "Sampling with replacement can repeat observations. Report source counts alongside "
+            "record counts. Exact fragments do not model platform errors or community abundance.",
+        ]
+    )
+    if len(split_manifests) > 1:
+        lines.extend(
+            [
+                "",
+                "Protocols reuse the same fragments from each participating genome. "
+                "Keep training and evaluation separate for each protocol. Pooling partitions "
+                "can put a test record into training.",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -735,6 +809,8 @@ def generate_benchmark(config: BenchmarkConfig, *, dry_run: bool = False) -> Ben
     output_dir = _safe_target(config.output_dir)
     if output_dir.exists() and not config.overwrite and not dry_run:
         raise FileExistsError(f"Output directory already exists: {output_dir}; use --force")
+    started = datetime.now(UTC)
+    inputs = _input_snapshot(config)
     prepared = _prepare(config)
     preflight_summary: dict[str, object] = {
         "genomes": len(prepared.catalog.genomes),
@@ -754,10 +830,16 @@ def generate_benchmark(config: BenchmarkConfig, *, dry_run: bool = False) -> Ben
         }
         return BenchmarkResult(output_dir=output_dir, summary=preflight_summary, dry_run=True)
 
-    started = datetime.now(UTC)
-    input_digests = _input_digest_map(config, prepared.catalog)
+    # Never knowingly publish a receipt for a different file than the one parsed.
+    if inputs != _input_snapshot(config) or set(prepared.catalog.source_files) != set(
+        inputs.virus_files + inputs.host_files
+    ):
+        raise ConfigurationError("Input files changed during preflight. Retry with stable inputs.")
+    input_digests = inputs.digests
+    # Staging under the checkout can itself introduce untracked files.
+    git_provenance = _git_provenance()
     with _atomic_bundle_directory(output_dir, overwrite=config.overwrite) as staging:
-        resolved_config = _semantic_config(config, input_digests)
+        resolved_config = _semantic_config(config, inputs)
         write_json(staging / "resolved-config.json", resolved_config)
         schema_dir = staging / "schemas"
         schema_dir.mkdir()
@@ -810,31 +892,9 @@ def generate_benchmark(config: BenchmarkConfig, *, dry_run: bool = False) -> Ben
                 "name": "CHIMERA",
                 "version": __version__,
                 "software_content_sha256": software_content_sha256(),
-                **_git_provenance(),
+                **git_provenance,
             },
-            "data_model": {
-                "alphabet": "IUPAC DNA",
-                "coordinate_system": "0-based-half-open",
-                "coordinate_systems": {
-                    "linear": "0-based-half-open",
-                    "circular": "0-based-half-open-circular",
-                },
-                "coordinate_semantics": {
-                    "linear": (
-                        "source_start is inclusive and source_end is exclusive; "
-                        "0 <= source_start < source_end <= source_length"
-                    ),
-                    "circular": (
-                        "coordinates are an unwrapped forward-source interval; source_start "
-                        "is in [0, source_length), source_end equals source_start plus "
-                        "fragment_length, and source_end may exceed source_length when the "
-                        "interval wraps the origin"
-                    ),
-                },
-                "fragment_headers": "opaque label-free identifiers",
-                "grouping": "canonical_topology_aware_genome_sha256_v2",
-                "synthetic": True,
-            },
+            "data_model": bundle_data_model(),
             "randomness": {
                 "master_seed": config.seed,
                 "algorithm": "Python random.Random with semantic BLAKE2b-derived sub-seeds",
@@ -871,35 +931,34 @@ def _content_identifier(digest: str) -> str:
     return f"sha256:{digest}"
 
 
-def _input_digest_map(
-    config: BenchmarkConfig,
-    catalog: ReferenceCatalog,
-) -> dict[Path, str]:
-    paths = set(catalog.source_files)
-    if config.metadata_path is not None:
-        paths.add(config.metadata_path.resolve())
-    if config.similarity_table is not None:
-        paths.add(config.similarity_table.resolve())
-    return {
-        path.resolve(): sha256_file(path.resolve())
-        for path in sorted(paths, key=lambda item: item.as_posix())
-    }
+def _input_snapshot(config: BenchmarkConfig) -> _InputSnapshot:
+    virus_files = discover_fasta_files(config.virus_paths)
+    host_files = discover_fasta_files(config.host_paths)
+    paths = set(virus_files + host_files)
+    for path in (config.metadata_path, config.similarity_table):
+        if path is not None:
+            if not path.is_file():
+                raise ConfigurationError(f"Expected a regular input file: {path}")
+            paths.add(path.resolve())
+    return _InputSnapshot(
+        virus_files, host_files, {path: sha256_file(path) for path in sorted(paths)}
+    )
 
 
 def _semantic_config(
     config: BenchmarkConfig,
-    input_digests: Mapping[Path, str],
+    inputs: _InputSnapshot,
 ) -> dict[str, object]:
+    input_digests = inputs.digests
     values = config.as_manifest_dict()
     values.pop("overwrite", None)
     values["output_dir"] = "bundle"
 
     def identifiers(paths: tuple[Path, ...]) -> list[str]:
-        files = discover_fasta_files(paths)
-        return sorted(_content_identifier(input_digests[path.resolve()]) for path in files)
+        return sorted(_content_identifier(input_digests[path]) for path in paths)
 
-    values["virus_paths"] = identifiers(config.virus_paths)
-    values["host_paths"] = identifiers(config.host_paths)
+    values["virus_paths"] = identifiers(inputs.virus_files)
+    values["host_paths"] = identifiers(inputs.host_files)
     values["metadata_path"] = (
         _content_identifier(input_digests[config.metadata_path.resolve()])
         if config.metadata_path is not None

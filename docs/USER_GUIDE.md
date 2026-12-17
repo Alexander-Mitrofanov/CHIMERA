@@ -106,6 +106,9 @@ contradictory virus/host content fatal even when topology metadata differs.
 Same-class duplicates within the same topology semantics either fail
 (`duplicate_policy = "error"`, recommended while curating) or are removed
 deterministically and recorded in root `excluded.tsv` (`duplicate_policy = "drop"`).
+If the same raw content or its reverse complement occurs under different
+topologies within one class, CHIMERA warns and keeps separate content groups.
+Check the annotations before claiming source independence.
 
 ## Metadata
 
@@ -133,17 +136,21 @@ sequence_id  genome_id  label  accession_version  release_date  topology  realm 
 ```
 
 The display above uses spaces for readability; the actual file must use tabs.
-Rank aliases such as `tax_family` are accepted. Headers are stripped,
+Rank aliases such as `tax_family` are accepted. When the main rank and its
+alias are both populated, they must agree after trimming and case folding.
+The main rank supplies the spelling. Headers are stripped,
 lowercased, and have spaces/hyphens converted to underscores. The ambiguous
 legacy date headers `deposited_at` and `create_date` are rejected. Verify the
 first-public date upstream and name the column exactly `release_date`.
 
 Metadata joining is strict: every FASTA ID needs exactly one metadata row and
-unused metadata rows are errors. Within one grouped genome, taxonomy at a rank
-must be consistent. Its effective release date is the latest segment release,
-because the complete grouped genome was not available earlier. A common
-`accession_version` is retained only when all segments agree; otherwise the
-group value is blank. Additional columns are accepted. Their per-record values
+unused metadata rows are errors. Within one grouped genome, nonempty values
+at a rank must agree ignoring case. The first spelling in lexical order
+represents the group. CHIMERA preserves each segment's spelling. The group date
+is the latest segment release if every date is known, otherwise it is unknown.
+CHIMERA leaves the group accession blank unless every segment supplies the
+same `accession_version`. It never infers an accession from a FASTA ID.
+Additional columns are accepted. Their per-record values
 are preserved as JSON in `sequences.tsv` `metadata_extra`; a value is promoted
 to `references.tsv` `metadata_extra` only when that key occurs with the same
 value on every segment of the grouped genome.
@@ -159,8 +166,9 @@ Pin `accession.version`, because sequence updates increment the version.
 ## TOML configuration
 
 Configuration may use a `[benchmark]` table (recommended) or place its fields
-at the TOML root. Relative paths in TOML are resolved from the configuration
-file's directory. Relative paths passed as CLI flags are resolved from the
+at the TOML root. Mixing both locations or repeating a setting under
+hyphenated and underscored names raises an error. Relative TOML paths use the
+directory of the actual file, following any link to it. Relative paths passed as CLI flags are resolved from the
 invocation directory. Explicit CLI flags override file values.
 
 ```toml
@@ -260,7 +268,7 @@ dataset. This is substring sampling, not an empirical read model.
 ### Random-fragment diagnostic
 
 CHIMERA first generates fragments for every source genome, then performs a
-deterministic shuffled split independently within each genome. Each genome has
+deterministic shuffled split within each genome and fragment length. Each stratum has
 non-empty train and test contributions, fragment IDs never overlap, and source
 genome overlap is expected. The combined output order is deterministically
 shuffled across classes and sources.
@@ -286,11 +294,11 @@ views:
 - `candidate_test` is the complete proposal, before the strict gate.
 - `test` is the strict retained set.
 
-For an external-table result, an above-threshold candidate is excluded only
-when `similarity > max_train_similarity` **and**
+For an external table, a candidate is excluded if **any** training pair has
+`similarity > max_train_similarity` **and**
 `coverage >= min_similarity_coverage`. Equality at the identity threshold is
-retained. A reported above-threshold hit below minimum coverage stays in the
-strict set with an explicit reason. Detected external hits always include
+retained. A high-identity hit with insufficient coverage does not prevent
+a different hit from triggering exclusion. Detected external hits always include
 aligned coverage. Built-in MinHash has no alignment coverage, so its coverage
 is absent and the identity gate applies.
 
@@ -300,18 +308,22 @@ Novelty strata are computed for the complete candidate set:
 - `moderate_similarity`: `>= moderate` and `< high`;
 - `low_similarity`: `>= low` and `< moderate`;
 - `distant_detectable`: a measured similarity `< low`;
-- `no_detectable_match`: no shared canonical k-mer or external detection.
+- `no_detectable_match`: no shared hash in the comparison sample or no external detection.
 
 Every stratum is written even when empty. The strata do not redefine strict
 membership. Report strict performance and candidate novelty curves separately.
+The default sketch cannot produce a detected estimate below 0.30. Its
+`distant_detectable` stratum will always be empty under the defaults.
+See the [calculation in the methodology](METHODOLOGY.md#novelty-strata).
 
 #### Built-in screen
 
 The offline engine hashes canonical unambiguous k-mers, never joins k-mers
 across contig boundaries, retains a stable bottom-k sketch, estimates Jaccard,
-and converts it to a Mash-style identity estimate. It is exact only when the
-sketch retains every unique canonical k-mer. Ambiguity-bearing k-mers are
-ignored. No shared k-mer is represented as no detectable match.
+and converts it to a Mash-style identity estimate. Jaccard is exact when both
+sketches retain every unique canonical k-mer. The identity remains an estimate.
+Ambiguity-bearing k-mers are ignored. A finite sample can miss real overlap.
+Nondetection has a blank similarity and the reason `no_detectable_match`.
 Circular contigs include origin-spanning k-mers, making their sketches
 invariant to origin rotation and reverse complementation. A contig shorter
 than k contributes no k-mers.
@@ -398,8 +410,15 @@ so do not treat taxonomic holdout as a substitute for similarity analysis.
 Generation occurs in a sibling staging directory. Files are flushed and
 atomically replaced, then the complete staged directory is committed. CHIMERA
 refuses `/`, the current directory, and the user's home directory as an output
-target. An existing directory is never overwritten without `--force`, and an
-unrecognized directory is never replaced even with `--force`.
+target. The output directory itself must not be a symlink. An existing directory
+is never overwritten without `--force`, and an unrecognized directory is never
+replaced even with `--force`. Use a private parent directory for restricted
+material. CHIMERA publishes directories with mode `0755` and files with `0644`.
+
+Generation compares input file inventories and SHA-256 digests before and
+after planning. Keep inputs stable throughout the run. These checks do not
+lock the files. An external similarity table is copied byte for byte, including
+any extra columns. Review its contents before sharing the bundle.
 
 Random decisions use Python `random.Random` with domain-separated,
 semantic BLAKE2b-derived sub-seeds. Input ordering does not alter semantic
@@ -423,7 +442,9 @@ chimera inspect --virus viruses.fna --host hosts.fna --metadata metadata.tsv --j
 prints `genome_id`, `label`, length, contig count, release date, and canonical
 SHA-256.
 
-Resolve the complete suite without output:
+Resolve the complete suite without output. This checks file availability and
+split plans. Sampling, fragment overlap checks and publication happen only
+during generation.
 
 ```console
 chimera suite --config benchmark.toml --dry-run
@@ -435,6 +456,11 @@ Validate a completed bundle independently:
 chimera validate benchmark-v1
 chimera validate benchmark-v1 --json
 ```
+
+Validation and `--force` require the generating implementation's
+`software_content_sha256` and version. Keep its wheel or exact source revision.
+Updates can change the receipt within a version. Use the original build to
+validate an older bundle and write regenerated results to a new directory.
 
 Discover stable public table columns:
 

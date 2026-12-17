@@ -13,6 +13,7 @@ import errno
 import gzip
 import io
 import os
+import stat
 import tempfile
 import zlib
 from collections.abc import Iterable, Iterator
@@ -79,6 +80,28 @@ def _coerce_input_roots(inputs: FastaInputs) -> tuple[Path, ...]:
     return roots
 
 
+def _walk_fasta_directory(root: Path) -> Iterator[Path]:
+    """Enumerate all inputs, propagating errors instead of skipping unreadable subtrees."""
+
+    pending = [root]
+    try:
+        while pending:
+            for candidate in pending.pop().iterdir():
+                mode = candidate.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    pending.append(candidate)
+                elif _is_fasta_path(candidate):
+                    if stat.S_ISLNK(mode):
+                        mode = candidate.stat().st_mode
+                        if stat.S_ISDIR(mode):
+                            continue  # Do not recurse into directory links.
+                    if not stat.S_ISREG(mode):
+                        raise FastaDiscoveryError(f"FASTA input is not a regular file: {candidate}")
+                    yield candidate.resolve(strict=True)
+    except OSError as error:
+        raise FastaDiscoveryError(f"Cannot enumerate FASTA inputs under {root}: {error}") from error
+
+
 def discover_fasta_files(inputs: FastaInputs) -> tuple[Path, ...]:
     """Discover supported FASTA files beneath one or more paths.
 
@@ -106,10 +129,8 @@ def discover_fasta_files(inputs: FastaInputs) -> tuple[Path, ...]:
             raise FastaDiscoveryError(
                 f"FASTA input is neither a regular file nor a directory: {root}"
             )
-        for candidate in root.rglob("*"):
-            if candidate.is_file() and _is_fasta_path(candidate):
-                resolved = candidate.resolve()
-                discovered.setdefault(resolved, resolved)
+        for resolved in _walk_fasta_directory(root):
+            discovered.setdefault(resolved, resolved)
 
     return tuple(sorted(discovered.values(), key=lambda path: path.as_posix()))
 

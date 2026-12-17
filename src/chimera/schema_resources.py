@@ -8,7 +8,9 @@ same public API works in both development and publication environments.
 from __future__ import annotations
 
 import json
+import math
 from enum import StrEnum
+from functools import cache
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -17,6 +19,7 @@ from typing import Final, TypeAlias, TypeGuard, cast
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import SchemaError
 from referencing import Registry, Resource
+from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012, SchemaRegistry
 
 from .errors import ConfigurationError, IntegrityError
@@ -90,7 +93,9 @@ def _read_schema_text(name: SchemaName) -> str:
 
 
 def _is_json_value(value: object) -> TypeGuard[JsonValue]:
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if value is None or isinstance(value, (str, int, bool)):
         return True
     if isinstance(value, list):
         return all(_is_json_value(item) for item in value)
@@ -109,7 +114,7 @@ def load_schema(name: SchemaName | str) -> JsonObject:
     schema_name = _coerce_schema_name(name)
     try:
         decoded: object = json.loads(_read_schema_text(schema_name))
-    except json.JSONDecodeError as error:
+    except (ValueError, RecursionError) as error:
         raise ConfigurationError(
             f"Packaged JSON Schema {_SCHEMA_FILES[schema_name]!r} is malformed: {error}"
         ) from error
@@ -133,11 +138,31 @@ def _offline_registry() -> SchemaRegistry:
         identifier = document.get("$id")
         if not isinstance(identifier, str) or not identifier:
             raise ConfigurationError(f"JSON Schema {name.value!r} has no nonempty $id")
+        if identifier in registry:
+            raise ConfigurationError(f"Duplicate packaged JSON Schema $id {identifier!r}")
         registry = registry.with_resource(
             identifier,
             Resource.from_contents(document, default_specification=DRAFT202012),
         )
     return registry
+
+
+@cache
+def _compiled_validator(schema_name: SchemaName) -> Draft202012Validator:
+    """Compile each installed contract once, keeping the cached document private."""
+
+    document = load_schema(schema_name)
+    try:
+        Draft202012Validator.check_schema(document)
+    except SchemaError as error:
+        raise ConfigurationError(
+            f"Packaged JSON Schema {schema_name.value!r} is invalid: {error.message}"
+        ) from error
+    return Draft202012Validator(
+        document,
+        registry=_offline_registry(),
+        format_checker=FormatChecker(),
+    )
 
 
 def validate_instance(instance: object, schema: SchemaName | str) -> None:
@@ -149,18 +174,15 @@ def validate_instance(instance: object, schema: SchemaName | str) -> None:
     """
 
     schema_name = _coerce_schema_name(schema)
-    document = load_schema(schema_name)
+    validator = _compiled_validator(schema_name)
     try:
-        Draft202012Validator.check_schema(document)
-    except SchemaError as error:
-        raise ConfigurationError(
-            f"Packaged JSON Schema {schema_name.value!r} is invalid: {error.message}"
+        is_json = _is_json_value(instance)
+    except RecursionError as error:
+        raise SchemaValidationError(
+            f"{schema_name.value} instance exceeds JSON nesting limit"
         ) from error
-    validator = Draft202012Validator(
-        document,
-        registry=_offline_registry(),
-        format_checker=FormatChecker(),
-    )
+    if not is_json:
+        raise SchemaValidationError(f"{schema_name.value} instance must be finite JSON data")
     errors = sorted(
         validator.iter_errors(instance),
         key=lambda error: tuple(str(part) for part in error.absolute_path),
@@ -177,15 +199,31 @@ def validate_packaged_schemas() -> None:
     """Check every packaged schema and all in-package references."""
 
     registry = _offline_registry()
-    for name in SchemaName:
-        document = load_schema(name)
+    for identifier, resource in registry.items():
         try:
-            Draft202012Validator.check_schema(document)
-            Draft202012Validator(document, registry=registry)
+            Draft202012Validator.check_schema(resource.contents)
         except SchemaError as error:
             raise ConfigurationError(
-                f"Packaged JSON Schema {name.value!r} is invalid: {error.message}"
+                f"Packaged JSON Schema {identifier!r} is invalid: {error.message}"
             ) from error
+        # Validator construction is lazy. Walk every subschema, including unused
+        # branches, without following references recursively through cycles.
+        pending = [(resource, registry.resolver(base_uri=identifier))]
+        while pending:
+            current, resolver = pending.pop()
+            if isinstance(current.contents, bool):
+                continue
+            ref = current.contents.get("$ref")
+            if isinstance(ref, str):
+                try:
+                    resolver.lookup(ref)
+                except Unresolvable as error:
+                    raise ConfigurationError(
+                        f"Packaged JSON Schema {identifier!r} has an unresolved $ref {ref!r}"
+                    ) from error
+            pending.extend(
+                (child, resolver.in_subresource(child)) for child in current.subresources()
+            )
 
 
 __all__ = [

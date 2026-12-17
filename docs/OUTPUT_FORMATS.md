@@ -159,8 +159,8 @@ One row per retained source genome. Print the current header with
 |---|---|
 | `genome_id` | User grouping ID; joins assignments and truth `source_genome_id`. |
 | `label` | `virus` or `host`. |
-| `accession_version` | Common supplied accession version, otherwise empty. |
-| `release_date` | Effective first-public-release date; grouped genomes use latest segment release. |
+| `accession_version` | Common accession version supplied for every segment, otherwise empty. |
+| `release_date` | Latest first-public release of any member, blank if any member lacks a date. |
 | `sequence_ids` | Canonical compact JSON array of member FASTA IDs in stable order. |
 | `contig_count` | Number of member FASTA records. |
 | `length_nt` | Sum of contig lengths. |
@@ -200,9 +200,10 @@ exclusion schema below with `split = reference_preflight` and fills
 
 ### `REPORT.md`
 
-A human-readable run summary: tool/seed, reference counts, protocol test counts,
-and interpretation limits. It is derived documentation, not a substitute for
-the JSON manifests or TSV assignments.
+This summary gives the tool version, seed, reference warnings, train/test genome
+and record counts, exclusions, and distinct shared fragment sequences after
+reverse-complement normalization. It includes the candidate denominator for
+similarity runs. Use the JSON manifests or TSV assignments for analysis.
 
 ### `checksums.sha256`
 
@@ -235,8 +236,9 @@ For the similarity-filtered protocol:
 
 - `candidate_test` is the entire genome-disjoint test proposal before the
   strict gate;
-- strict `test` omits candidates whose best result passes both the configured
-  above-identity and coverage gate;
+- strict `test` omits candidates for which any comparison satisfies the
+  exclusion rule, even when another comparison has higher identity but
+  insufficient coverage;
 - each candidate occurs in exactly one `test_strata` novelty view, irrespective
   of strict retention.
 
@@ -304,6 +306,12 @@ One row per retained or protocol-excluded source genome. The random-fragment pro
 Use both `partition` and `candidate_partition` to distinguish a strict similarity
 exclusion from a source never proposed for test.
 
+A candidate with no detection has `reason = no_detectable_match` and
+`similarity_bin = no_detectable_match`. Its nearest source and numeric
+evidence fields are empty. A measured zero has a numerical value and a
+nearest source. For external runs, `external-similarity.tsv` preserves the
+input bytes and must match the SHA-256 receipt in the resolved configuration.
+
 ### Per-protocol `excluded.tsv`
 
 One row per source excluded from the final protocol. Empty files retain the
@@ -349,7 +357,7 @@ The stable split manifest contains:
 | `candidate_test` | Similarity-only statistics for the complete candidate view. |
 
 Fragment-statistic objects include `records`, `bases`, `gc_fraction`,
-`ambiguous_fraction`, `records_by_label`, `records_by_length`,
+`ambiguous_fraction`, `records_by_label`, `records_by_label_and_length`, `records_by_length`,
 `source_genomes`, and `records_by_genome`. Fractions are JSON `null` for an
 empty view.
 
@@ -395,9 +403,13 @@ behavior.
 ## Compatibility policy
 
 Bundle and split schema URNs identify the contract. Consumers should reject an
-unknown major URN and must select fields by header name, not position. The v2
+unknown major URN and must select fields by header name, not position. The v1
 filesystem inventory is exact: extra entries are invalid even when checksum-
 listed. Do not depend on row order as a randomization mechanism, opaque ID
 internals, or prose in `REPORT.md`.
 Resolve content IDs through a separately archived receipt/catalog when original
-filenames matter. Record the CHIMERA version alongside the schema.
+filenames matter. Archive the generating implementation along with its version
+and schema. Validation checks its exact software content digest. Large JSON
+fields in `references.tsv` and `sequences.tsv` can exceed Python's default
+CSV field size. CHIMERA temporarily raises the parser limit for these tables
+to accommodate up to 16,777,216 characters per field.

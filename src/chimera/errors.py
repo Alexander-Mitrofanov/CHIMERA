@@ -19,5 +19,9 @@ class IntegrityError(ChimeraError):
     """A leakage, checksum, or output-integrity invariant failed."""
 
 
+class NonviableSplitError(IntegrityError):
+    """A proposed partition would omit a required class."""
+
+
 class ExternalToolError(ChimeraError):
     """An optional external bioinformatics tool could not be used safely."""

@@ -244,6 +244,40 @@ def test_toml_read_and_section_shape_errors_are_wrapped(tmp_path: Path) -> None:
         BenchmarkConfig.from_toml(non_table)
 
 
+def test_toml_does_not_ignore_fields_outside_benchmark(tmp_path):
+    config_path = tmp_path / "mixed.toml"
+    config_path.write_text(
+        'seed = 1234\n[benchmark]\nvirus_paths = ["v.fna"]\nhost_paths = ["h.fna"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match=r"Unexpected root field.*seed"):
+        BenchmarkConfig.from_toml(config_path)
+
+
+def test_toml_rejects_invalid_utf8_as_a_configuration_error(tmp_path):
+    config_path = tmp_path / "malformed.toml"
+    config_path.write_bytes(b"[benchmark]\n#\xff\n")
+    with pytest.raises(ConfigurationError, match="Cannot read TOML"):
+        BenchmarkConfig.from_toml(config_path)
+
+
+def test_hyphenated_and_underscored_aliases_cannot_silently_overwrite_each_other(tmp_path):
+    values = minimal_mapping() | {"test-fraction": 0.1, "test_fraction": 0.4}
+    with pytest.raises(ConfigurationError, match=r"Duplicate configuration field.*test_fraction"):
+        BenchmarkConfig.from_mapping(values, base_dir=tmp_path)
+
+
+def test_toml_rejects_dangling_output_link_before_resolving_it(tmp_path):
+    (tmp_path / "output").symlink_to(tmp_path / "not-created", target_is_directory=True)
+    config_path = tmp_path / "symlink.toml"
+    config_path.write_text(
+        'virus_paths = ["v.fna"]\nhost_paths = ["h.fna"]\noutput_dir = "output"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match=r"output_dir.*symbolic link"):
+        BenchmarkConfig.from_toml(config_path)
+
+
 def test_manifest_dict_is_json_compatible(tmp_path):
     config = BenchmarkConfig.from_mapping(
         minimal_mapping()

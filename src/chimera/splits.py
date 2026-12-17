@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TypeAlias, cast
 
 from .config import MissingMetadataPolicy, SimilarityBands, SplitKind
-from .errors import ConfigurationError, InputError, IntegrityError
+from .errors import ConfigurationError, InputError, IntegrityError, NonviableSplitError
 from .models import Genome, Label
 from .similarity import SimilarityHit, best_train_matches, read_similarity_table
 
@@ -480,54 +480,36 @@ def _choose_temporal_cutoff(
     groups: Sequence[_GenomeGroup],
     *,
     dates: Mapping[str, date],
+    effective_dates: Mapping[str, date],
     test_fraction: float,
     seed: int,
 ) -> date:
-    effective_dates = {
-        group.group_id: min(
-            dates[genome.genome_id] for genome in group.genomes if genome.genome_id in dates
-        )
-        for group in groups
-        if any(genome.genome_id in dates for genome in group.genomes)
-    }
-    possible = sorted(set(effective_dates.values()))
+    """Sweep observed dates once, moving each dated group into training together."""
+
+    counts_by_date: dict[date, Counter[Label]] = defaultdict(Counter)
+    totals: Counter[Label] = Counter()
+    for group in groups:
+        effective = effective_dates.get(group.group_id)
+        if effective is None:
+            continue
+        count = sum(genome.genome_id in dates for genome in group.genomes)
+        counts_by_date[effective][group.label] += count
+        totals[group.label] += count
+
+    remaining = totals.copy()
     viable: list[tuple[float, float, bytes, date]] = []
-    for cutoff in possible:
-        fractions: list[float] = []
-        all_test = 0
-        all_count = 0
-        is_viable = True
-        for label in Label:
-            label_groups = [
-                group
-                for group in groups
-                if group.label is label and group.group_id in effective_dates
-            ]
-            train_count = sum(
-                len([genome for genome in group.genomes if genome.genome_id in dates])
-                for group in label_groups
-                if effective_dates[group.group_id] <= cutoff
+    for cutoff, released in sorted(counts_by_date.items()):
+        remaining.subtract(released)
+        if not all(0 < remaining[label] < totals[label] for label in Label):
+            continue
+        viable.append(
+            (
+                sum(abs(remaining[label] / totals[label] - test_fraction) for label in Label),
+                abs(remaining.total() / totals.total() - test_fraction),
+                _semantic_rank(seed, "temporal-cutoff", cutoff.isoformat()),
+                cutoff,
             )
-            test_count = sum(
-                len([genome for genome in group.genomes if genome.genome_id in dates])
-                for group in label_groups
-                if effective_dates[group.group_id] > cutoff
-            )
-            if train_count == 0 or test_count == 0:
-                is_viable = False
-                break
-            fractions.append(test_count / (train_count + test_count))
-            all_test += test_count
-            all_count += train_count + test_count
-        if is_viable:
-            viable.append(
-                (
-                    sum(abs(fraction - test_fraction) for fraction in fractions),
-                    abs((all_test / all_count) - test_fraction),
-                    _semantic_rank(seed, "temporal-cutoff", cutoff.isoformat()),
-                    cutoff,
-                )
-            )
+        )
     if not viable:
         raise ConfigurationError(
             "No release-date cutoff can place at least one virus and one host genome "
@@ -576,12 +558,6 @@ def temporal_holdout(
     if not dates:
         raise ConfigurationError("No genomes have release_date metadata")
 
-    cutoff = requested_cutoff or _choose_temporal_cutoff(
-        groups,
-        dates=dates,
-        test_fraction=test_fraction,
-        seed=seed,
-    )
     effective_dates = {
         group.group_id: min(
             dates[genome.genome_id] for genome in group.genomes if genome.genome_id in dates
@@ -589,6 +565,14 @@ def temporal_holdout(
         for group in groups
         if any(genome.genome_id in dates for genome in group.genomes)
     }
+
+    cutoff = requested_cutoff or _choose_temporal_cutoff(
+        groups,
+        dates=dates,
+        effective_dates=effective_dates,
+        test_fraction=test_fraction,
+        seed=seed,
+    )
 
     assignments: list[SplitAssignment] = []
     for genome in sorted(genomes, key=lambda item: item.genome_id):
@@ -644,7 +628,11 @@ def temporal_holdout(
 def _normalize_requested_taxa(values: Iterable[str]) -> tuple[str, ...]:
     result: list[str] = []
     seen: set[str] = set()
+    if isinstance(values, str):
+        values = (values,)
     for value in values:
+        if not isinstance(value, str):
+            raise ConfigurationError("holdout_taxa must contain taxon names")
         normalized = value.strip()
         if not normalized:
             raise ConfigurationError("holdout_taxa cannot contain blank names")
@@ -799,7 +787,7 @@ def taxonomic_holdout(
     rank = taxonomy_rank.strip().lower()
     if not rank or any(character.isspace() for character in rank):
         raise ConfigurationError("taxonomy_rank must be one non-empty rank name")
-    if isinstance(auto_holdout_count, bool) or auto_holdout_count < 1:
+    if type(auto_holdout_count) is not int or auto_holdout_count < 1:
         raise ConfigurationError("auto_holdout_count must be at least 1")
     requested = _normalize_requested_taxa(holdout_taxa)
 
@@ -856,9 +844,9 @@ def _validate_similarity_parameters(
     min_similarity_coverage: float,
     similarity_bands: SimilarityBands,
 ) -> None:
-    if isinstance(similarity_k, bool) or similarity_k < 1:
+    if type(similarity_k) is not int or similarity_k < 1:
         raise ConfigurationError("similarity_k must be a positive integer")
-    if isinstance(sketch_size, bool) or sketch_size < 1:
+    if type(sketch_size) is not int or sketch_size < 1:
         raise ConfigurationError("sketch_size must be a positive integer")
     if not math.isfinite(max_train_similarity) or not 0.0 <= max_train_similarity <= 1.0:
         raise ConfigurationError("max_train_similarity must be finite and within [0, 1]")
@@ -899,6 +887,8 @@ def _similarity_candidate_assignment(
     exclude = gate_similarity is not None
     if exclude:
         reason = "similarity_above_strict_identity_and_coverage_gate"
+    elif hit.similarity is None:
+        reason = "no_detectable_match"
     elif maximum_above_threshold:
         reason = "similarity_above_identity_below_minimum_coverage"
     else:
@@ -1081,7 +1071,7 @@ def _validate_partition(plan: SplitPlan) -> None:
             for assignment in plan.assignments
         )
         if train_count == 0 or test_count == 0:
-            raise IntegrityError(
+            raise NonviableSplitError(
                 f"{plan.kind.value} split is not class-viable: {label.value} has "
                 f"train={train_count}, test={test_count}"
             )
@@ -1171,6 +1161,8 @@ def _validate_similarity(plan: SplitPlan) -> None:
                 for value in (
                     assignment.max_train_similarity,
                     assignment.nearest_train_genome_id,
+                    assignment.similarity_bin,
+                    assignment.similarity_coverage,
                     assignment.similarity_method,
                     assignment.strict_gate_similarity,
                 )
@@ -1201,6 +1193,12 @@ def _validate_similarity(plan: SplitPlan) -> None:
                 f"Genome {assignment.genome_id!r} has inconsistent maximum-hit provenance"
             )
         excluded_by_gate = assignment.strict_gate_similarity is not None
+        if assignment.max_train_similarity is None and (
+            excluded_by_gate or assignment.similarity_coverage is not None
+        ):
+            raise IntegrityError(
+                f"Genome {assignment.genome_id!r} has coverage or gate evidence without a detection"
+            )
         maximum_itself_qualifies = (
             assignment.max_train_similarity is not None
             and assignment.max_train_similarity > threshold
@@ -1234,6 +1232,22 @@ def _validate_similarity(plan: SplitPlan) -> None:
             ):
                 raise IntegrityError(
                     f"Genome {assignment.genome_id!r} gate hit exceeds its recorded maximum"
+                )
+            # A qualifying maximum must itself be the trigger. A lower-coverage
+            # maximum can only be superseded by a different pair.
+            if maximum_itself_qualifies:
+                if (
+                    assignment.strict_gate_train_genome_id != assignment.nearest_train_genome_id
+                    or assignment.strict_gate_similarity != assignment.max_train_similarity
+                    or assignment.strict_gate_coverage != assignment.similarity_coverage
+                    or assignment.strict_gate_method != assignment.similarity_method
+                ):
+                    raise IntegrityError(
+                        "Qualifying maximum hit disagrees with strict-gate evidence"
+                    )
+            elif assignment.strict_gate_train_genome_id == assignment.nearest_train_genome_id:
+                raise IntegrityError(
+                    "Nonqualifying maximum hit cannot also trigger the strict gate"
                 )
         expected_partition = SplitPartition.EXCLUDED if excluded_by_gate else SplitPartition.TEST
         if assignment.partition is not expected_partition:

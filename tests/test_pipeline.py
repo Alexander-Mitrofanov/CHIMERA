@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import json
 import os
 import random
@@ -100,6 +101,14 @@ def test_one_command_generates_all_five_publication_protocols(tmp_path):
         manifest = json.loads((split_dir / "split.json").read_text())
         assert manifest["validation"]["status"] == "pass"
     similarity = config.output_dir / SplitKind.SIMILARITY.directory_name
+    report = (config.output_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "Protocols reuse the same fragments" in report
+    assert "retained 2 of 2 proposed genomes" in report
+    assert "Shared sequences" in report
+    assert "empty by construction" in report
+    assert "held out 1 distinct viral `family`" in report
+    assert "Training includes releases through 2018-01-01" in report
+    assert "| `genome` | 2 | 16 | 2 | 16 | 0 | 0 |" in report
     assert (similarity / "candidate_test.fasta.gz").is_file()
     for similarity_bin in (
         "high_similarity",
@@ -277,6 +286,42 @@ def test_atomic_bundle_keeps_staging_private_and_publishes_shared_modes(tmp_path
         )
     finally:
         os.umask(previous_umask)
+
+
+def test_invalid_temporal_cutoff_is_an_input_error_before_publication(tmp_path):
+    config = suite_config(tmp_path)
+    options = {
+        **config.as_manifest_dict(),
+        "splits": ["temporal"],
+        "temporal_cutoff": "2030-01-01",
+    }
+    with pytest.raises(ConfigurationError, match="not class-viable"):
+        generate_benchmark(BenchmarkConfig.from_mapping(options))
+    assert not config.output_dir.exists()
+
+
+def test_git_state_is_captured_before_staging_creates_untracked_files(tmp_path, monkeypatch):
+    config = suite_config(tmp_path)
+
+    def observe():
+        return {"git_revision": "a" * 40, "git_dirty": any(tmp_path.glob(".bundle.staging-*"))}
+
+    monkeypatch.setattr(pipeline_module, "_git_provenance", observe)
+    generate_benchmark(config)
+    assert (
+        json.loads((config.output_dir / "manifest.json").read_text())["tool"]["git_dirty"] is False
+    )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_preflight_checks_every_declared_input_even_for_selected_splits(tmp_path, dry_run):
+    options = {
+        **suite_config(tmp_path).as_manifest_dict(),
+        "splits": ["genome"],
+        "similarity_table": tmp_path / "absent.tsv",
+    }
+    with pytest.raises(ConfigurationError, match=r"regular input file.*absent\.tsv"):
+        generate_benchmark(BenchmarkConfig.from_mapping(options), dry_run=dry_run)
 
 
 def test_dry_run_resolves_every_plan_without_creating_output(tmp_path):
@@ -691,33 +736,71 @@ def _external_similarity_config(tmp_path):
     )
 
 
-def test_external_similarity_table_is_snapshotted_and_content_addressed(tmp_path):
+@pytest.mark.parametrize("line_break", [b"\n", b"\r\n"])
+def test_external_similarity_table_is_snapshotted_and_content_addressed(tmp_path, line_break):
     config = _external_similarity_config(tmp_path)
+    original = line_break.join(config.similarity_table.read_bytes().splitlines())
+    config.similarity_table.write_bytes(original)
     result = generate_benchmark(config)
     split_dir = result.output_dir / SplitKind.SIMILARITY.directory_name
-    assert (
-        split_dir / "external-similarity.tsv"
-    ).read_bytes() == config.similarity_table.read_bytes()
+    snapshot = split_dir / "external-similarity.tsv"
+    assert snapshot.read_bytes() == original
+    report = (config.output_dir / "REPORT.md").read_text()
+    assert "external table" in report
+    assert "empty by construction" not in report
     split_manifest = json.loads((split_dir / "split.json").read_text(encoding="utf-8"))
     source = split_manifest["parameters"]["similarity_source"]
-    assert source.startswith("sha256:")
+    assert source == f"sha256:{hashlib.sha256(original).hexdigest()}"
     assert split_manifest["parameters"]["similarity_table"] == source
+
+    snapshot.write_bytes(original + line_break)
+    pipeline_module.write_checksums(result.output_dir)
+    with pytest.raises(IntegrityError, match="snapshot digest disagrees with input receipt"):
+        pipeline_module.validate_bundle(result.output_dir)
+
+
+@pytest.mark.parametrize("change", ["metadata", "fasta", "discovery"])
+def test_input_changes_during_preflight_cannot_receive_misleading_receipts(
+    tmp_path, monkeypatch, change
+):
+    config = suite_config(tmp_path)
+    virus = config.virus_paths[0]
+    directory = tmp_path / "viruses"
+    directory.mkdir()
+    virus = virus.rename(directory / virus.name)
+    config = BenchmarkConfig.from_mapping({**config.as_manifest_dict(), "virus_paths": [directory]})
+    prepare = pipeline_module._prepare
+
+    def change_after_read(config):
+        prepared = prepare(config)
+        if change == "discovery":
+            (directory / "new.fna").write_text(">extra\nACGT\n")
+        else:
+            path = config.metadata_path if change == "metadata" else virus
+            path.write_bytes(path.read_bytes() + b"\n")
+        return prepared
+
+    monkeypatch.setattr(pipeline_module, "_prepare", change_after_read)
+    with pytest.raises(ConfigurationError, match="Input files changed during preflight"):
+        generate_benchmark(config)
+    assert not config.output_dir.exists()
 
 
 def test_external_similarity_snapshot_read_failure_is_wrapped(tmp_path, monkeypatch):
     config = _external_similarity_config(tmp_path)
     table = config.similarity_table
     assert table is not None
-    real_read_text = Path.read_text
+    real_copyfile = shutil.copyfile
 
     def fail_table(path, *args, **kwargs):
         if path == table:
             raise OSError("snapshot unavailable")
-        return real_read_text(path, *args, **kwargs)
+        return real_copyfile(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", fail_table)
+    monkeypatch.setattr(shutil, "copyfile", fail_table)
     with pytest.raises(ConfigurationError, match="Cannot snapshot external similarity table"):
         generate_benchmark(config)
+    assert not config.output_dir.exists()
 
 
 @pytest.mark.parametrize("dirty", [False, True])
@@ -775,3 +858,28 @@ def test_git_provenance_handles_subprocess_failure(tmp_path, monkeypatch):
         "git_revision": "unknown",
         "git_dirty": None,
     }
+
+
+def test_safe_target_rejects_existing_output_symlink(tmp_path):
+    destination = tmp_path / "bundle"
+    destination.mkdir()
+    target = tmp_path / "link"
+    target.symlink_to(destination, target_is_directory=True)
+    with pytest.raises(ConfigurationError, match="symbolic link"):
+        _safe_target(target)
+
+
+def test_force_rejects_linked_marker_before_reading_it(tmp_path, monkeypatch):
+    destination = tmp_path / "bundle"
+    destination.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_bytes(f"{BUNDLE_SCHEMA}\n".encode("ascii"))
+    marker = destination / ".chimera-bundle"
+    marker.symlink_to(outside)
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("A linked marker must be rejected before the first read")
+
+    monkeypatch.setattr(Path, "open", unexpected_open)
+    with pytest.raises(ConfigurationError, match="symbolic links"):
+        pipeline_module._require_valid_existing_bundle(destination)

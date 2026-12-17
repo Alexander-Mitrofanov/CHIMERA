@@ -15,15 +15,16 @@ import math
 import re
 import zlib
 from collections import Counter
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from threading import RLock
 from typing import Any, NoReturn, TextIO, cast
 
 from . import __version__
-from .config import BenchmarkConfig, SplitKind
+from .config import BenchmarkConfig, DuplicatePolicy, SplitKind
 from .errors import ChimeraError, IntegrityError
 from .fasta import FastaFormatError, read_fasta
 from .fragments import derive_seed, generate_fragments, split_fragments_random
@@ -36,10 +37,18 @@ from .models import (
     Topology,
     canonical_sequence_hash,
     deterministic_genome_hash,
+    deterministic_topology_agnostic_genome_hash,
     reverse_complement,
 )
-from .output import REFERENCE_COLUMNS, SEQUENCE_COLUMNS, TRUTH_COLUMNS, json_ready, verify_checksums
-from .provenance import software_content_sha256
+from .output import (
+    REFERENCE_COLUMNS,
+    SEQUENCE_COLUMNS,
+    TRUTH_COLUMNS,
+    json_ready,
+    sha256_file,
+    verify_checksums,
+)
+from .provenance import bundle_data_model, software_content_sha256
 from .schema_resources import (
     JSON_SCHEMA_NAMES,
     SchemaName,
@@ -248,6 +257,12 @@ def _require_files(root: Path, relative_paths: tuple[str, ...]) -> None:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
+    def finite_number(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            _fail(f"{path}: non-finite JSON number {token!r}")
+        return value
+
     def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         value: dict[str, Any] = {}
         for key, item in pairs:
@@ -257,10 +272,15 @@ def _read_json(path: Path) -> dict[str, Any]:
         return value
 
     try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicates)
+        value = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=reject_duplicates,
+            parse_constant=finite_number,
+            parse_float=finite_number,
+        )
     except IntegrityError:
         raise
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         _fail(f"Cannot read JSON object {path}: {error}")
     if not isinstance(value, dict):
         _fail(f"{path}: top-level JSON value must be an object")
@@ -276,9 +296,41 @@ def _open_text(path: Path) -> TextIO:
         _fail(f"Cannot open table {path}: {error}")
 
 
+def _same_json(left: object, right: object) -> bool:
+    """Compare typed JSON values, distinguishing e.g. true from the integer 1."""
+
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+_INVENTORY_LIMIT_LOCK = RLock()
+_INVENTORY_FIELD_LIMIT = 16 * 1024 * 1024
+
+
+@contextmanager
+def _inventory_field_limit(path: Path) -> Iterator[None]:
+    """Allow grouped ID arrays larger than the default 128 KiB CSV field."""
+
+    if path.name not in {"references.tsv", "sequences.tsv"}:
+        yield
+        return
+    # csv only exposes a process-wide setting. Serialize inventory readers
+    # and restore the caller's limit even if parsing or decompression fails.
+    with _INVENTORY_LIMIT_LOCK:
+        previous = csv.field_size_limit()
+        limit = min(_INVENTORY_FIELD_LIMIT, path.stat().st_size)
+        if limit <= previous:
+            yield
+            return
+        csv.field_size_limit(limit)
+        try:
+            yield
+        finally:
+            csv.field_size_limit(previous)
+
+
 def _read_tsv(path: Path, required: tuple[str, ...]) -> tuple[dict[str, str], ...]:
     try:
-        with _open_text(path) as handle:
+        with _inventory_field_limit(path), _open_text(path) as handle:
             reader = csv.DictReader(handle, delimiter="\t", strict=True)
             header = reader.fieldnames or []
             if len(header) != len(set(header)):
@@ -292,7 +344,10 @@ def _read_tsv(path: Path, required: tuple[str, ...]) -> tuple[dict[str, str], ..
                     _fail(f"{path}:{line_number}: row has more fields than the header")
                 if any(value is None for value in row.values()):
                     _fail(f"{path}:{line_number}: row has fewer fields than the header")
-                rows.append({key: (value or "").strip() for key, value in row.items()})
+                rows.append(row)
+            extra = sorted(set(header) - set(required))
+            if extra:
+                _fail(f"{path}: unexpected column(s): {', '.join(extra)}")
             return tuple(rows)
     except IntegrityError:
         raise
@@ -348,11 +403,14 @@ def _parse_fraction(
 
 def _parse_date(value: str, *, path: Path, line_number: int, field: str) -> date:
     try:
-        return date.fromisoformat(value)
+        parsed = date.fromisoformat(value)
     except ValueError as error:
         raise IntegrityError(
             f"{path}:{line_number}: {field} must be ISO YYYY-MM-DD, got {value!r}"
         ) from error
+    if parsed.isoformat() != value:
+        _fail(f"{path}:{line_number}: {field} must be ISO YYYY-MM-DD, got {value!r}")
+    return parsed
 
 
 def _parse_json_string_map(
@@ -368,7 +426,7 @@ def _parse_json_string_map(
 
     try:
         parsed = json.loads(value, object_pairs_hook=reject_duplicates)
-    except json.JSONDecodeError as error:
+    except (ValueError, RecursionError) as error:
         raise IntegrityError(f"{path}:{line_number}: {field} must be a JSON object") from error
     if not isinstance(parsed, dict) or any(
         not isinstance(key, str) or not isinstance(item, str) for key, item in parsed.items()
@@ -382,7 +440,7 @@ def _parse_json_string_list(
 ) -> tuple[str, ...]:
     try:
         parsed = json.loads(value)
-    except json.JSONDecodeError as error:
+    except (ValueError, RecursionError) as error:
         raise IntegrityError(f"{path}:{line_number}: {field} must be a JSON array") from error
     if (
         not isinstance(parsed, list)
@@ -491,6 +549,8 @@ def _read_source_sequences(
         contigs = read_fasta(fasta_path)
     except (FastaFormatError, OSError, ValueError) as error:
         raise IntegrityError(f"Cannot validate source FASTA {fasta_path}: {error}") from error
+    if any(contig.description for contig in contigs):
+        _fail(f"{fasta_path}: source FASTA headers must contain only sequence IDs")
     fasta_ids = tuple(contig.sequence_id for contig in contigs)
     row_ids = tuple(row["sequence_id"] for row in rows)
     if fasta_ids != row_ids:
@@ -577,6 +637,7 @@ def _read_source_sequences(
     )
     if frozenset(sources) != expected_ids:
         _fail("sequences.tsv must inventory every retained source sequence exactly once")
+    raw_labels: dict[str, str] = {}
     for genome_id, reference in references.items():
         genome_contigs = tuple(by_genome.get(genome_id, ()))
         if len(genome_contigs) != reference.contig_count:
@@ -585,6 +646,9 @@ def _read_source_sequences(
             _fail(f"Source length disagrees for genome {genome_id!r}")
         if deterministic_genome_hash(genome_contigs) != reference.digest:
             _fail(f"Source content digest disagrees for genome {genome_id!r}")
+        raw_digest = deterministic_topology_agnostic_genome_hash(genome_contigs)
+        if raw_labels.setdefault(raw_digest, reference.label) != reference.label:
+            _fail(f"Cross-class content conflict ignoring topology for genome {genome_id!r}")
         expected_inputs = {
             sources[sequence_id].source_input_id for sequence_id in reference.sequence_ids
         }
@@ -601,11 +665,7 @@ def _read_source_sequences(
                 f"Genome-level release_date for {genome_id!r} is not the latest "
                 "fully known segment release date"
             )
-        accessions = {
-            contig.accession_version
-            for contig in genome_contigs
-            if contig.accession_version is not None
-        }
+        accessions = {contig.accession_version or "" for contig in genome_contigs}
         expected_accession = next(iter(accessions)) if len(accessions) == 1 else ""
         if reference.accession_version != expected_accession:
             _fail(
@@ -616,9 +676,9 @@ def _read_source_sequences(
         for contig in genome_contigs:
             for rank, value in contig.taxonomy:
                 taxonomy_by_rank.setdefault(rank, set()).add(value)
-        if any(len(values) != 1 for values in taxonomy_by_rank.values()):
+        if any(len({v.casefold() for v in values}) != 1 for values in taxonomy_by_rank.values()):
             _fail(f"Per-sequence taxonomy conflicts within genome {genome_id!r}")
-        expected_taxonomy = {rank: next(iter(values)) for rank, values in taxonomy_by_rank.items()}
+        expected_taxonomy = {rank: min(values) for rank, values in taxonomy_by_rank.items()}
         if dict(reference.taxonomy) != expected_taxonomy:
             _fail(f"Genome taxonomy for {genome_id!r} disagrees with per-sequence inventory")
     return sources
@@ -748,7 +808,9 @@ def _read_partition(
         if allow_empty:
             try:
                 with _open_text(fasta_path) as handle:
-                    genuinely_empty = not handle.read().strip()
+                    # gzip accepts a zero-byte file as EOF. A valid empty view
+                    # must still contain the gzip framing written by CHIMERA.
+                    genuinely_empty = fasta_path.stat().st_size > 0 and handle.read(1) == ""
             except (OSError, UnicodeError, EOFError, zlib.error):
                 genuinely_empty = False
         if allow_empty and genuinely_empty:
@@ -757,6 +819,8 @@ def _read_partition(
             raise IntegrityError(f"Cannot validate FASTA {fasta_path}: {error}") from error
     except (OSError, ValueError) as error:
         raise IntegrityError(f"Cannot validate FASTA {fasta_path}: {error}") from error
+    if any(contig.description for contig in contigs):
+        _fail(f"{fasta_path}: fragment FASTA headers must contain only opaque IDs")
     fasta_ids = tuple(contig.sequence_id for contig in contigs)
     sequences = {contig.sequence_id: contig.sequence for contig in contigs}
     if len(sequences) != len(contigs):
@@ -843,7 +907,9 @@ def _read_partition(
             if start >= len(source.sequence) or end > start + len(source.sequence):
                 _fail(f"{truth_path}:{line_number}: invalid circular source coordinates")
             expected_coordinate_system = "0-based-half-open-circular"
-            expected_sequence = (source.sequence + source.sequence)[start:end]
+            expected_sequence = source.sequence[start:end]
+            if end > len(source.sequence):
+                expected_sequence += source.sequence[: end - len(source.sequence)]
         if row["coordinate_system"] != expected_coordinate_system:
             _fail(f"{truth_path}:{line_number}: coordinate_system disagrees with topology")
         if row["strand"] == "-":
@@ -949,6 +1015,13 @@ def _validate_truth_assignments(
                 _fail(
                     f"{split_dir}/{partition.name}: truth names unknown source sequence "
                     f"{row['source_sequence_id']!r} for genome {genome_id!r}"
+                )
+            if assignment["candidate_partition"] != "test" and any(
+                row[field]
+                for field in ("similarity_bin", "max_train_similarity", "nearest_train_genome_id")
+            ):
+                _fail(
+                    f"{split_dir}/{partition.name}: non-candidate truth carries similarity evidence"
                 )
 
     if kind is SplitKind.RANDOM:
@@ -1080,7 +1153,7 @@ def _validate_recomputed_assignments(
             "split_unit": "fragment",
             "test_fraction": config.test_fraction,
         }
-        if dict(parameters) != expected_parameters:
+        if not _same_json(parameters, expected_parameters):
             _fail(f"{split_dir / 'split.json'}: random parameters disagree with resolved config")
         for line_number, genome in enumerate(sorted(genomes, key=lambda item: item.genome_id), 2):
             observed = assignments[genome.genome_id]
@@ -1117,14 +1190,19 @@ def _validate_recomputed_assignments(
                     _fail(f"{assignment_path}:{line_number}: invalid random-fragment {field}")
         return None
 
-    evidence_mode = parameters.get("similarity_evidence_mode")
     similarity_table: Path | None = None
-    if kind is SplitKind.SIMILARITY and evidence_mode == "external-all-pairs":
+    if kind is SplitKind.SIMILARITY and config.similarity_table is not None:
         similarity_table = split_dir / "external-similarity.tsv"
         if not similarity_table.is_file():
             _fail(f"{split_dir}: external similarity evidence snapshot is missing")
-    elif kind is SplitKind.SIMILARITY and evidence_mode != "built-in-recomputable":
-        _fail(f"{split_dir / 'split.json'}: unknown similarity_evidence_mode")
+        try:
+            snapshot_id = f"sha256:{sha256_file(similarity_table)}"
+        except OSError as error:
+            raise IntegrityError(
+                f"Cannot read evidence snapshot {similarity_table}: {error}"
+            ) from error
+        if snapshot_id != config.similarity_table.name:
+            _fail(f"{similarity_table}: snapshot digest disagrees with input receipt")
     try:
         plan = build_split_plan(
             kind,
@@ -1147,11 +1225,10 @@ def _validate_recomputed_assignments(
         raise IntegrityError(f"{split_dir}: cannot reproduce split plan: {error}") from error
 
     expected_parameters = cast(dict[str, object], json_ready(plan.parameters))
-    if kind is SplitKind.SIMILARITY and similarity_table is not None:
-        original = config.similarity_table.name if config.similarity_table is not None else None
-        expected_parameters["similarity_source"] = original
-        expected_parameters["similarity_table"] = original
-    if dict(parameters) != expected_parameters:
+    if kind is SplitKind.SIMILARITY and config.similarity_table is not None:
+        expected_parameters["similarity_source"] = config.similarity_table.name
+        expected_parameters["similarity_table"] = config.similarity_table.name
+    if not _same_json(parameters, expected_parameters):
         _fail(f"{split_dir / 'split.json'}: parameters disagree with resolved config/recomputation")
     expected_by_id = {assignment.genome_id: assignment for assignment in plan.assignments}
     for line_number, genome_id in enumerate(assignments, 2):
@@ -1370,7 +1447,8 @@ def _expected_fragment_views(
         active = genomes
     else:
         assert plan is not None
-        active_ids = set(plan.train_ids | plan.test_ids)
+        train_ids, test_ids = plan.train_ids, plan.test_ids
+        active_ids = set(train_ids | test_ids)
         if kind is SplitKind.SIMILARITY:
             active_ids.update(
                 assignment.genome_id
@@ -1396,10 +1474,8 @@ def _expected_fragment_views(
             candidate: tuple[Fragment, ...] = ()
         else:
             assert plan is not None
-            train = tuple(
-                fragment for fragment in fragments if fragment.genome_id in plan.train_ids
-            )
-            test = tuple(fragment for fragment in fragments if fragment.genome_id in plan.test_ids)
+            train = tuple(fragment for fragment in fragments if fragment.genome_id in train_ids)
+            test = tuple(fragment for fragment in fragments if fragment.genome_id in test_ids)
             candidate_ids = {
                 assignment.genome_id
                 for assignment in plan.assignments
@@ -1542,7 +1618,7 @@ def _validate_split(
     split_path = split_dir / "split.json"
     split_manifest = _read_json(split_path)
     validate_instance(split_manifest, SchemaName.SPLIT)
-    if split_manifest != embedded_manifest:
+    if not _same_json(split_manifest, embedded_manifest):
         _fail(f"{split_path}: content disagrees with the copy embedded in manifest.json")
     if (
         split_manifest.get("schema") != _SPLIT_SCHEMA
@@ -1553,6 +1629,8 @@ def _validate_split(
     parameters = split_manifest.get("parameters")
     if not isinstance(parameters, Mapping):
         _fail(f"{split_path}: parameters must be an object")
+    if ("candidate_test" in split_manifest) != (kind is SplitKind.SIMILARITY):
+        _fail(f"{split_path}: candidate_test statistics must appear only for similarity")
 
     assignments = _read_assignments(split_dir / "assignments.tsv", kind, references)
     plan = _validate_recomputed_assignments(
@@ -1577,6 +1655,13 @@ def _validate_split(
         sources=sources,
         references=references,
     )
+    # Check the data volume before replaying a potentially erroneous request.
+    excluded = sum(row["partition"] == "excluded" for row in assignments.values())
+    expected_records = (len(assignments) - excluded) * config.fragments_per_genome
+    if len(train.rows) + len(test.rows) != expected_records:
+        _fail(
+            f"{split_path}: emitted fragment count disagrees with resolved config and assignments"
+        )
     expected_train, expected_test, expected_candidate = _expected_fragment_views(
         kind, genomes, plan, config
     )
@@ -1585,7 +1670,6 @@ def _validate_split(
     _validate_truth_assignments(kind, split_dir, (train, test), assignments, references)
     _compare_partition_stats(split_path, split_manifest, train)
     _compare_partition_stats(split_path, split_manifest, test)
-    excluded = sum(row["partition"] == "excluded" for row in assignments.values())
     if split_manifest.get("excluded_genomes") != excluded:
         _fail(f"{split_path}: excluded_genomes count is incorrect")
     _validate_recorded_split_checks(
@@ -1690,10 +1774,67 @@ def _validate_execution(root: Path, manifest: Mapping[str, Any]) -> None:
         _fail(f"{path}: platform must be a non-empty string")
 
 
+def _validate_group_extras(
+    reference: _Reference,
+    sources: Mapping[str, _SourceSequence],
+    duplicates: list[dict[str, str]],
+) -> None:
+    """Reconcile shared sequence metadata and the generated provenance fields."""
+
+    segments = [sources[sequence_id] for sequence_id in reference.sequence_ids]
+    common = set(segments[0].metadata_extra.items())
+    for segment in segments[1:]:
+        common.intersection_update(segment.metadata_extra.items())
+    expected = dict(common)
+    if len(segments) > 1:
+        expected["grouped_sequence_count"] = str(len(segments))
+        missing = sorted(item.sequence_id for item in segments if not item.release_date)
+        if missing:
+            expected["group_release_date_policy"] = "unknown_incomplete_segment_dates"
+            expected["missing_release_date_sequences"] = ",".join(missing)
+        else:
+            expected["group_release_date_policy"] = "latest_segment_release"
+
+    if duplicates:
+        dates = {row["genome_id"]: row["release_date"] for row in duplicates}
+        dates[reference.genome_id] = reference.release_date
+        earliest = min(dates, key=lambda key: (not dates[key], dates[key], key))
+        if earliest != reference.genome_id:
+            _fail(
+                f"Duplicate group for {reference.genome_id!r} did not retain the earliest release"
+            )
+        known = {item.accession_version for item in segments}
+        known.update(row["source_accession_version"] for row in duplicates)
+        known.discard("")
+        # Dropped multi-segment sources have no segment inventory in the bundle.
+        # Their extra accession IDs can be checked for order, but not reconstructed.
+        if len(segments) > 1:
+            recorded = reference.metadata_extra.get("chimera_duplicate_accession_versions", "")
+            known.update(filter(None, recorded.split(",")))
+        expected.update(
+            chimera_duplicate_genome_ids=",".join(sorted(dates)),
+            chimera_duplicate_accession_versions=",".join(sorted(known)),
+            chimera_duplicate_release_dates=",".join(
+                f"{key}:{dates[key] or 'unknown'}" for key in sorted(dates)
+            ),
+            chimera_duplicate_source_sequence_digests=",".join(
+                sorted({item.canonical_sha256 for item in segments})
+            ),
+            chimera_duplicate_merge_policy="earliest_known_public_release",
+        )
+    if reference.metadata_extra != expected:
+        _fail(
+            f"Genome metadata_extra for {reference.genome_id!r} disagrees with "
+            "per-sequence inventory or duplicate exclusions"
+        )
+
+
 def _validate_root_exclusions(
     root: Path,
     manifest: Mapping[str, Any],
     references: Mapping[str, _Reference],
+    sources: Mapping[str, _SourceSequence],
+    duplicate_policy: DuplicatePolicy,
 ) -> None:
     path = root / "excluded.tsv"
     rows = _read_tsv(path, _EXCLUSION_COLUMNS)
@@ -1705,6 +1846,7 @@ def _validate_root_exclusions(
     ) != len(rows):
         _fail("manifest references.preflight_exclusions disagrees with excluded.tsv")
     seen: set[str] = set()
+    duplicates: dict[str, list[dict[str, str]]] = {}
     similarity_fields = {
         "nearest_train_genome_id",
         "max_train_similarity",
@@ -1740,6 +1882,11 @@ def _validate_root_exclusions(
             _parse_date(
                 row["release_date"], path=path, line_number=line_number, field="release_date"
             )
+        duplicates.setdefault(duplicate_of.genome_id, []).append(row)
+    if duplicates and duplicate_policy is not DuplicatePolicy.DROP:
+        _fail(f"{path}: preflight exclusions require duplicate_policy='drop'")
+    for reference in references.values():
+        _validate_group_extras(reference, sources, duplicates.get(reference.genome_id, []))
 
 
 def _validate_manifest_provenance(root: Path, manifest: Mapping[str, Any]) -> None:
@@ -1834,6 +1981,23 @@ def _validate_input_inventory_links(
     )
     if by_role.get("external_similarity_table", set()) != expected_similarity:
         _fail(f"{root / 'manifest.json'}: similarity input provenance disagrees with config")
+    if not references.get("preflight_exclusions") and (
+        virus_sources != configured_virus or host_sources != configured_host
+    ):
+        _fail("Reference FASTA receipt has no retained sequence or preflight exclusion")
+    if config.metadata_path is None and (
+        len(virus_sources | host_sources) != len(sources)
+        or any(
+            source.genome_id != source.sequence_id
+            or source.topology != "linear"
+            or source.accession_version
+            or source.release_date
+            or source.taxonomy
+            or source.metadata_extra
+            for source in sources.values()
+        )
+    ):
+        _fail("Source inventory requires metadata, but the input metadata receipt is absent")
 
 
 def _validate_embedded_schemas(root: Path) -> None:
@@ -1852,7 +2016,7 @@ def _validate_embedded_schemas(root: Path) -> None:
     for schema_name in JSON_SCHEMA_NAMES:
         path = schema_dir / schema_filename(schema_name)
         embedded = _read_json(path)
-        if embedded != load_schema(schema_name):
+        if not _same_json(embedded, load_schema(schema_name)):
             _fail(f"{path}: embedded schema differs from CHIMERA {__version__}")
 
 
@@ -1938,6 +2102,8 @@ def validate_bundle(root: Path | str) -> ValidationReport:
     validate_instance(manifest, SchemaName.BUNDLE)
     if manifest.get("schema") != _BUNDLE_SCHEMA:
         _fail(f"{manifest_path}: unsupported bundle schema {manifest.get('schema')!r}")
+    if not _same_json(manifest.get("data_model"), bundle_data_model()):
+        _fail(f"{manifest_path}: data_model disagrees with CHIMERA coordinate or grouping rules")
     split_manifests = manifest.get("splits")
     if not isinstance(split_manifests, Mapping) or not split_manifests:
         _fail(f"{manifest_path}: splits must be a non-empty object")
@@ -1947,19 +2113,13 @@ def validate_bundle(root: Path | str) -> ValidationReport:
     _validate_bundle_layout(root_path, config)
     _validate_execution(root_path, manifest)
     references = _read_references(root_path, manifest)
-    sources = _read_source_sequences(root_path, references)
-    genomes = _reconstruct_genomes(references, sources)
+    try:
+        sources = _read_source_sequences(root_path, references)
+        genomes = _reconstruct_genomes(references, sources)
+    except (TypeError, ValueError) as error:
+        raise IntegrityError(f"Invalid source inventory metadata: {error}") from error
     _validate_input_inventory_links(root_path, manifest, config, sources)
-    _validate_root_exclusions(root_path, manifest, references)
-    observed_split_directories = {
-        child.name
-        for child in root_path.iterdir()
-        if child.is_dir() and child.name in {kind.directory_name for kind in SplitKind}
-    }
-    expected_split_directories = {kind.directory_name for kind in config.splits}
-    if observed_split_directories != expected_split_directories:
-        _fail("On-disk protocol directories disagree with the resolved split set")
-
+    _validate_root_exclusions(root_path, manifest, references, sources, config.duplicate_policy)
     split_counts: list[tuple[str, int, int]] = []
     primary_fasta_records = 0
     primary_truth_rows = 0

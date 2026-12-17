@@ -28,6 +28,16 @@ def genome(genome_id: str, sequence: str, label: Label = Label.VIRUS) -> Genome:
     return Genome(genome_id, label, (Contig(f"{genome_id}.1", sequence),))
 
 
+@pytest.mark.parametrize(("unique", "denominator"), [(2000, 3999), (2001, 2000)])
+def test_default_screen_minimum_for_one_shared_hash(unique, denominator):
+    left = GenomeSketch("left", frozenset(range(2000)), 21, 2000, unique, "a")
+    right = GenomeSketch("right", frozenset({0, *range(2000, 3999)}), 21, 2000, unique, "b")
+    jaccard, shared = sketch_jaccard(left, right)
+    assert shared == 1
+    assert jaccard == 1 / denominator
+    assert mash_identity(jaccard, k=21) > 0.63
+
+
 def test_identical_and_reverse_complement_genomes_have_identity_one():
     left = sketch_genome(genome("a", "ACGT" * 30), k=7, sketch_size=100)
     right = sketch_genome(genome("b", reverse_complement("ACGT" * 30)), k=7, sketch_size=100)
@@ -215,6 +225,13 @@ def test_similarity_evidence_serialization_is_lossless():
     assert float(row["coverage"]) == coverage
     assert row["similarity"] != f"{similarity:.8f}"
     assert format_similarity_value(None) == ""
+    assert format_similarity_value(-0.0) == "0.0"
+
+
+@pytest.mark.parametrize("k", [True, 0, -3, 5.5])
+def test_mash_identity_requires_positive_integer_even_at_jaccard_endpoints(k):
+    with pytest.raises(ValueError, match="positive integer"):
+        mash_identity(0.0, k=k)
 
 
 @pytest.mark.parametrize("value", [True, "0.5", object()])

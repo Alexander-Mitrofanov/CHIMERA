@@ -46,6 +46,14 @@ def write_fasta(path: Path, records: dict[str, str]) -> Path:
     return path
 
 
+def test_unknown_library_policy_cannot_silently_drop_duplicate_sources(tmp_path):
+    a = write_fasta(tmp_path / "v1.fna", {"v1": "ACTG"})
+    b = write_fasta(tmp_path / "v2.fna", {"v2": "ACTG"})
+    host = write_fasta(tmp_path / "host.fna", {"h": "TTGT"})
+    with pytest.raises(InputError, match="duplicate_policy"):
+        load_reference_catalog((a, b), (host,), duplicate_policy="typo")
+
+
 def test_groups_segmented_genome_and_uses_latest_release_date(tmp_path):
     viruses = write_fasta(tmp_path / "virus.fna", {"segA": "ACGT" * 30, "segB": "TGCA" * 30})
     hosts = write_fasta(tmp_path / "host.fna", {"host1": "GATTACA" * 20})
@@ -65,6 +73,47 @@ def test_groups_segmented_genome_and_uses_latest_release_date(tmp_path):
     assert grouped.metadata.release_date.isoformat() == "2020-01-01"
     assert grouped.metadata.taxon("family") == "FamilyA"
     assert grouped.metadata.accession_version is None
+
+
+@pytest.mark.parametrize("second_accession", ["", "SEG.1"])
+def test_group_needs_all_accessions_and_preserves_taxonomy_spelling(tmp_path, second_accession):
+    hosts = write_fasta(tmp_path / "host.fna", {"h": "GATTACA"})
+    metadata = tmp_path / "metadata.tsv"
+    records = {"a": "AGTA", "b": "GGAT"}
+    for order in (list(records), list(reversed(records))):
+        viruses = write_fasta(tmp_path / "virus.fna", {key: records[key] for key in order})
+        rows = {
+            "a": "a\tgroup\tSEG.1\texample\n",
+            "b": f"b\tgroup\t{second_accession}\tExample\n",
+        }
+        metadata.write_text(
+            "sequence_id\tgenome_id\taccession_version\tfamily\n"
+            + "".join(rows[key] for key in order)
+            + "h\th\t\t\n",
+            encoding="utf-8",
+        )
+        catalog = load_reference_catalog((viruses,), (hosts,), metadata_path=metadata)
+        grouped = catalog.by_id()["group"]
+        assert grouped.metadata.accession_version == (second_accession or None)
+        assert grouped.metadata.taxon("family") == "Example"
+        assert [contig.accession_version for contig in grouped.contigs] == [
+            "SEG.1",
+            second_accession or None,
+        ]
+        assert [dict(contig.taxonomy)["family"] for contig in grouped.contigs] == [
+            "example",
+            "Example",
+        ]
+
+
+def test_no_metadata_does_not_infer_accessions_from_fasta_ids(tmp_path):
+    viruses = write_fasta(tmp_path / "virus.fna", {"example.1": "AGTA"})
+    hosts = write_fasta(tmp_path / "host.fna", {"h": "GATTACA"})
+    catalog = load_reference_catalog((viruses,), (hosts,))
+    assert not catalog.warnings
+    for genome in catalog.genomes:
+        assert genome.metadata.accession_version is None
+        assert genome.contigs[0].accession_version is None
 
 
 def test_grouped_genome_date_is_unknown_if_any_segment_date_is_missing(tmp_path):
@@ -150,7 +199,7 @@ def test_cross_class_exact_content_is_fatal_across_topology_declarations(tmp_pat
         load_reference_catalog((viruses,), (hosts,), metadata_path=metadata)
 
 
-def test_same_class_identical_sequence_with_different_topology_remains_distinct(tmp_path):
+def test_same_class_identical_sequence_with_different_topology_remains_distinct(tmp_path, caplog):
     sequence = "TACGAACCGGTT" * 10
     linear = write_fasta(tmp_path / "virus-linear.fna", {"v-linear": sequence})
     circular = write_fasta(tmp_path / "virus-circular.fna", {"v-circular": sequence})
@@ -175,6 +224,10 @@ def test_same_class_identical_sequence_with_different_topology_remains_distinct(
     assert {"v-linear", "v-circular"} <= set(retained)
     assert retained["v-linear"].digest != retained["v-circular"].digest
     assert not catalog.exclusions
+    assert len(catalog.warnings) == 1
+    assert "v-circular, v-linear" in catalog.warnings[0]
+    assert "separate partitions" in catalog.warnings[0]
+    assert catalog.warnings[0] in caplog.messages
 
 
 def test_same_class_duplicates_can_be_dropped_with_audit_row(tmp_path):
@@ -268,6 +321,14 @@ def test_metadata_open_failure_and_empty_table_are_actionable(tmp_path):
         ("sequence_id\nv1\nv1\n", "duplicate metadata sequence_id"),
         ("sequence_id\tlabel\nv1\tother\n", "label must be 'virus' or 'host'"),
         ("sequence_id\trelease_date\nv1\t2020/01/02\n", "release_date must use ISO"),
+        ("sequence_id\trelease_date\nv1\t20200102\n", "release_date must use ISO"),
+        ("sequence_id\trelease_date\nv1\t2020-W01-4\n", "release_date must use ISO"),
+        ("sequence_id\nwrong id\n", r"metadata.tsv:2: sequence_id"),
+        ("sequence_id\taccession_version\nv1\tbad id\n", r"metadata.tsv:2: accession_version"),
+        (
+            "sequence_id\tfamily\ttax_family\nv1\tExample\tOther\n",
+            r"metadata.tsv:2: conflicting values for family and tax_family",
+        ),
         ("sequence_id\ttopology\nv1\tbranched\n", "topology must be"),
     ],
 )
@@ -288,6 +349,18 @@ def test_metadata_csv_and_tax_prefix_are_supported(tmp_path):
     assert record.label is Label.VIRUS
     assert record.taxonomy == (("family", "Exampleviridae"),)
     assert record.extra == (("custom", "receipt-1"),)
+
+
+def test_metadata_aliases_accept_missing_and_case_variants(tmp_path):
+    path = tmp_path / "metadata.tsv"
+    path.write_text(
+        "sequence_id\tfamily\tTax Family\nv1\t Example \texample\nv2\t\tOther\n",
+        encoding="utf-8",
+    )
+    records = read_metadata(path)
+    assert records["v1"].taxonomy == (("family", "Example"),)
+    assert records["v2"].taxonomy == (("family", "Other"),)
+    assert not records["v1"].extra
 
 
 def test_source_path_is_required_from_fasta_reader(monkeypatch):
@@ -372,6 +445,22 @@ def test_duplicate_drop_rejects_conflicting_taxonomy(tmp_path):
             metadata_path=metadata,
             duplicate_policy=DuplicatePolicy.DROP,
         )
+
+
+def test_duplicate_drop_uses_earliest_representative_spelling_when_case_differs(tmp_path):
+    virus = write_fasta(tmp_path / "virus.fna", {"v1": "ACGT", "v2": "ACGT"})
+    host = write_fasta(tmp_path / "host.fna", {"h1": "GATTACA"})
+    metadata = tmp_path / "metadata.tsv"
+    metadata.write_text(
+        "sequence_id\tfamily\trelease_date\nv1\tAlpha\t2022-01-01\nv2\talpha\t2021-01-01\nh1\t\t\n",
+        encoding="utf-8",
+    )
+    catalog = load_reference_catalog(
+        (virus,), (host,), metadata_path=metadata, duplicate_policy=DuplicatePolicy.DROP
+    )
+    assert catalog.by_id()["v2"].metadata.taxon("family") == "alpha"
+    assert catalog.exclusions[0].duplicate_of == "v2"
+    assert not catalog.warnings
 
 
 def test_topology_aware_cross_class_digest_check_is_defensive(tmp_path, monkeypatch):

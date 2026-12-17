@@ -10,7 +10,7 @@ import pytest
 
 import chimera.cli as cli_module
 from chimera.cli import _config_from_namespace, build_parser, legacy_main, main
-from chimera.config import SplitKind
+from chimera.config import BenchmarkConfig, SplitKind
 from chimera.errors import ConfigurationError, IntegrityError
 from chimera.pipeline import BenchmarkResult
 
@@ -201,6 +201,22 @@ def test_invalid_toml_document_is_wrapped_as_configuration_error(tmp_path, paylo
         _config_from_namespace(args)
 
 
+def test_toml_symlink_keeps_relative_inputs_at_the_file_location(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    virus, host = write_inputs(source)
+    write_inputs(tmp_path)
+    config = source / "pipeline.toml"
+    config.write_text('virus_paths = ["virus.fna"]\nhost_paths = ["host.fna"]\n')
+    link = tmp_path / "link.toml"
+    link.symlink_to(config)
+    cli_config = _config_from_namespace(build_parser().parse_args(["suite", "--config", str(link)]))
+    assert cli_config == BenchmarkConfig.from_toml(link)
+    assert cli_config.virus_paths == (virus,)
+    assert cli_config.host_paths == (host,)
+    assert cli_config.output_dir.parent == source
+
+
 def test_missing_toml_file_is_wrapped_as_configuration_error(tmp_path):
     args = build_parser().parse_args(["generate", "--config", str(tmp_path / "missing.toml")])
     with pytest.raises(ConfigurationError, match="Cannot read TOML"):
@@ -229,6 +245,43 @@ def test_similarity_band_flags_merge_and_reject_non_table_config(tmp_path):
     )
     with pytest.raises(ConfigurationError, match="must be a table"):
         _config_from_namespace(args)
+
+
+def test_cli_preserves_unmodified_hyphenated_thresholds_and_overrides_one_field(tmp_path):
+    config_path = tmp_path / "aliases.toml"
+    config_path.write_text(
+        '[benchmark]\nvirus-paths = ["v.fna"]\nhost-paths = ["h.fna"]\n'
+        "test-fraction = 0.1\nsimilarity-bands = { high = 0.85, moderate = 0.6 }\n",
+        encoding="utf-8",
+    )
+    args = build_parser().parse_args(
+        [
+            "generate",
+            "--config",
+            str(config_path),
+            "--similarity-low",
+            "0.1",
+            "--test-fraction",
+            "0.4",
+        ]
+    )
+    config = _config_from_namespace(args)
+    assert config.test_fraction == 0.4
+    assert config.similarity_bands.high == 0.85
+    assert config.similarity_bands.moderate == 0.6
+    assert config.similarity_bands.low == 0.1
+
+
+def test_cli_rejects_output_link_before_force_or_reference_reads(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    original = tmp_path / "original"
+    original.mkdir()
+    Path("link").symlink_to(original, target_is_directory=True)
+    result = main(["generate", "--virus", "v.fa", "--host", "h.fa", "--outdir", "link", "--force"])
+    assert result == 2
+    assert "symbolic link" in caplog.text
+    assert Path("link").is_symlink()
+    assert not list(original.iterdir())
 
 
 class _FakeValidationReport:
@@ -329,6 +382,15 @@ def test_legacy_entry_point_warns_and_delegates(monkeypatch, capsys):
 def test_missing_required_sources_returns_documented_user_error(tmp_path):
     result = main(["suite", "--outdir", str(tmp_path / "out"), "--dry-run"])
     assert result == 2
+
+
+@pytest.mark.parametrize("command", ["inspect", "generate", "suite"])
+@pytest.mark.parametrize("option", ["--virus", "--host"])
+def test_empty_reference_argument_cannot_scan_working_directory(capsys, command, option):
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args([command, option, ""])
+    assert exc.value.code == 2
+    assert "non-empty FASTA" in capsys.readouterr().err
 
 
 def test_empty_outdir_flag_returns_exit_two_without_traceback(tmp_path, caplog, capsys):

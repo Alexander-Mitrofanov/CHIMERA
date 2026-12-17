@@ -6,6 +6,29 @@ All notable user-visible changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Benchmark integrity review
+
+- Reject ambiguous TOML overrides, unreadable input trees, conflicting
+  taxonomy aliases, invalid calendar dates and unknown duplicate policies.
+  Resolve TOML paths consistently through symlinks. Missing accessions remain
+  blank, including grouped accessions when only some segments supply them.
+- Warn on same-class sequence matches across topology declarations. Compare
+  rank names case-insensitively while preserving segment spellings.
+- Distinguish `no_detectable_match` from measured similarity in assignment
+  reasons. Report exclusions, source counts, cross-partition sequence overlap,
+  shared intervals and structurally empty similarity bands.
+- Preserve external evidence bytes, check their input receipts, detect input
+  changes during planning and capture Git provenance before staging.
+- Tighten bundle checks for headers, group metadata, exclusions, evidence,
+  JSON types, coordinate descriptions, checksums and safe replacement.
+  Accept large grouped inventories. Treat nonviable generation requests as
+  configuration errors.
+- Reuse schema validators and split membership sets. Accumulate date counts
+  once during cutoff selection. Preserve the existing scoring and tie breaks.
+- Keep the v1 file layout and defaults. Archive the original implementation
+  to validate earlier bundles. See the [review](docs/REVIEW.md) for evidence
+  and scientific limitations.
+
 ### Maintenance
 
 - Simplify configuration normalization, share JSON/directory utilities, use

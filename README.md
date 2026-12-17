@@ -252,12 +252,17 @@ and column definitions.
 
 ## Scientific interpretation
 
+- Evaluate each protocol separately. They reuse the same underlying fragments,
+  so pooling their partitions can expose test observations during training.
+- Read `REPORT.md` for source counts, exclusions, sequence overlap and
+  protocol-specific caveats. Report source genomes alongside fragment counts.
 - Treat random-fragment results as a diagnostic, not evidence of
   unseen-genome recognition.
 - Genome holdout prevents shared source genomes and equivalent whole-genome
   content across partitions, but it does not guarantee low homology.
 - Similarity values and thresholds are study choices, not universal viral
-  species boundaries.
+  species boundaries. The built-in defaults leave the lowest detected band
+  empty by construction. A missing match can reflect limited sketch sampling.
 - A temporal run over present-day references is retrospective. A prospective
   claim requires an immutable historical sequence and taxonomy snapshot.
 - Taxonomic holdout depends on the supplied normalized rank strings and is not
@@ -266,8 +271,9 @@ and column definitions.
   biological correctness of user-provided labels, dates, taxonomy, or external
   similarity evidence.
 
-The detailed algorithms and assumptions are documented in
-[Methodology](docs/METHODOLOGY.md).
+See [Methodology](docs/METHODOLOGY.md) for the algorithms and assumptions
+and the [engineering and scientific review](docs/REVIEW.md) for tested
+invariants and remaining limitations.
 
 ## Reproducibility and safety
 
@@ -275,8 +281,10 @@ CHIMERA derives random decisions from a master seed and stable semantic
 identities rather than input order. It writes canonical JSON/TSV, deterministic
 gzip streams, content-addressed input receipts, the fully resolved
 configuration, software provenance, and SHA-256 checksums. With identical input
-bytes, configuration, CHIMERA version, and compatible Python behavior,
-checksummed outputs are repeatable.
+bytes, configuration, CHIMERA build, Git state, and compatible Python behavior,
+checksummed outputs are repeatable. Keep the generating wheel or exact source
+revision. Validation compares the installed software's content digest, even
+when two revisions have the same version number.
 
 Generation occurs in a staging directory and is committed atomically. Absolute
 local input paths are not stored in checked provenance, and broad or

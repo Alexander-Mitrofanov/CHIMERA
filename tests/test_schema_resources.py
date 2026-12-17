@@ -421,13 +421,52 @@ def test_offline_registry_requires_every_schema_identifier(monkeypatch):
         schema_module._offline_registry()
 
 
+def test_offline_registry_rejects_duplicate_schema_ids(monkeypatch):
+    monkeypatch.setattr(schema_module, "load_schema", lambda _name: {"$id": "urn:duplicate"})
+    with pytest.raises(ConfigurationError, match=r"Duplicate.*\$id"):
+        validate_packaged_schemas()
+
+
+@pytest.mark.parametrize("target", ["#/$defs/missing", "urn:chimera:schema:missing:1"])
+def test_packaged_reference_checks_resolve_unused_branches(monkeypatch, target):
+    def broken(name):
+        document = load_schema(name)
+        if name is SchemaName.BUNDLE:
+            document["$defs"] = {"unused": {"$ref": target}}
+        return document
+
+    monkeypatch.setattr(schema_module, "load_schema", broken)
+    with pytest.raises(ConfigurationError, match=r"unresolved \$ref"):
+        validate_packaged_schemas()
+
+
 def test_validate_instance_wraps_an_invalid_packaged_schema(monkeypatch):
     def invalid(_document):
         raise SchemaError("invalid schema")
 
+    schema_module._compiled_validator.cache_clear()
     monkeypatch.setattr(schema_module.Draft202012Validator, "check_schema", invalid)
     with pytest.raises(ConfigurationError, match=r"Packaged JSON Schema.*invalid"):
         validate_instance({}, "bundle")
+
+
+def test_offline_validator_is_reused_and_still_checks_every_record() -> None:
+    schema_module._compiled_validator.cache_clear()
+    validate_instance(_split_manifest(), SchemaName.SPLIT)
+    changed = _split_manifest()
+    changed["protocol"] = "unknown"
+    with pytest.raises(SchemaValidationError, match="protocol"):
+        validate_instance(changed, "split")
+    cache = schema_module._compiled_validator.cache_info()
+    assert (cache.misses, cache.hits) == (1, 1)
+
+
+@pytest.mark.parametrize("number", [float("inf"), float("-inf"), float("nan")])
+def test_unconstrained_parameters_reject_nonfinite_numbers(number: float) -> None:
+    manifest = _split_manifest()
+    manifest["parameters"] = {"untyped": [number]}
+    with pytest.raises(SchemaValidationError, match="finite JSON"):
+        validate_instance(manifest, "split")
 
 
 def test_validate_packaged_schemas_wraps_schema_errors(monkeypatch):

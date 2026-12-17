@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -19,7 +20,10 @@ from .models import (
     Label,
     Topology,
     deterministic_topology_agnostic_genome_hash,
+    validate_stable_id,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 TAXONOMY_RANKS = (
     "realm",
@@ -40,6 +44,13 @@ METADATA_RECOMMENDED_COLUMNS = (
     "release_date",
     "topology",
     *TAXONOMY_RANKS,
+)
+_METADATA_FIELDS = frozenset(
+    (
+        *METADATA_REQUIRED_COLUMNS,
+        *METADATA_RECOMMENDED_COLUMNS,
+        *(f"tax_{rank}" for rank in TAXONOMY_RANKS),
+    )
 )
 
 
@@ -102,11 +113,28 @@ def _parse_release_date(raw: str, *, path: Path, line_number: int) -> date | Non
     if not value:
         return None
     try:
-        return date.fromisoformat(value)
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() != value:
+            raise ValueError("not YYYY-MM-DD")
+        return parsed
     except ValueError as exc:
         raise InputError(
             f"{path}:{line_number}: release_date must use ISO YYYY-MM-DD, got {value!r}"
         ) from exc
+
+
+def _read_taxonomy(row: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
+    """Keep the supplied spelling while checking both names for each rank."""
+
+    taxonomy: list[tuple[str, str]] = []
+    for rank in TAXONOMY_RANKS:
+        primary = row.get(rank, "")
+        alias = row.get(f"tax_{rank}", "")
+        if primary and alias and primary.casefold() != alias.casefold():
+            raise ValueError(f"conflicting values for {rank} and tax_{rank}")
+        if primary or alias:
+            taxonomy.append((rank, primary or alias))
+    return tuple(taxonomy)
 
 
 def read_metadata(path: Path) -> dict[str, MetadataRecord]:
@@ -126,9 +154,6 @@ def read_metadata(path: Path) -> dict[str, MetadataRecord]:
             header = _normalized_header(reader.fieldnames or ())
             if "sequence_id" not in header:
                 raise InputError(f"Metadata {path} is missing required column 'sequence_id'")
-            date_columns = [
-                name for name in ("release_date", "deposited_at", "create_date") if name in header
-            ]
             legacy_date_columns = [
                 name for name in ("deposited_at", "create_date") if name in header
             ]
@@ -136,10 +161,6 @@ def read_metadata(path: Path) -> dict[str, MetadataRecord]:
                 raise InputError(
                     f"Metadata {path} uses ambiguous legacy date column(s) {legacy_date_columns}; "
                     "provide a verified first-public date in release_date"
-                )
-            if len(date_columns) > 1:
-                raise InputError(
-                    f"Metadata {path} has ambiguous date columns {date_columns}; use only release_date"
                 )
             for raw_row in reader:
                 line_number = reader.line_num
@@ -166,9 +187,8 @@ def read_metadata(path: Path) -> dict[str, MetadataRecord]:
                     raise InputError(
                         f"{path}:{line_number}: label must be 'virus' or 'host', got {raw_label!r}"
                     ) from exc
-                date_column = date_columns[0] if date_columns else ""
                 release_date = _parse_release_date(
-                    row.get(date_column, ""), path=path, line_number=line_number
+                    row.get("release_date", ""), path=path, line_number=line_number
                 )
                 topology_value = (row.get("topology") or "linear").lower()
                 if topology_value == "linear":
@@ -179,35 +199,25 @@ def read_metadata(path: Path) -> dict[str, MetadataRecord]:
                     raise InputError(
                         f"{path}:{line_number}: topology must be 'linear' or 'circular'"
                     )
-                taxonomy = tuple(
-                    (rank, row.get(rank) or row.get(f"tax_{rank}", ""))
-                    for rank in TAXONOMY_RANKS
-                    if row.get(rank) or row.get(f"tax_{rank}")
-                )
-                consumed = {
-                    "sequence_id",
-                    "genome_id",
-                    "label",
-                    "accession_version",
-                    "release_date",
-                    "deposited_at",
-                    "create_date",
-                    "topology",
-                    *TAXONOMY_RANKS,
-                    *(f"tax_{rank}" for rank in TAXONOMY_RANKS),
-                }
                 extra = tuple(
-                    sorted((key, value) for key, value in row.items() if key not in consumed)
+                    sorted(
+                        (key, value) for key, value in row.items() if key not in _METADATA_FIELDS
+                    )
                 )
+                accession_version = row.get("accession_version") or None
                 try:
+                    validate_stable_id(sequence_id, field_name="sequence_id")
+                    validate_stable_id(genome_id, field_name="Invalid genome group ID")
+                    if accession_version:
+                        validate_stable_id(accession_version, field_name="accession_version")
                     records[sequence_id] = MetadataRecord(
                         sequence_id=sequence_id,
                         genome_id=genome_id,
                         label=label,
-                        accession_version=row.get("accession_version") or None,
+                        accession_version=accession_version,
                         release_date=release_date,
                         topology=topology,
-                        taxonomy=taxonomy,
+                        taxonomy=_read_taxonomy(row),
                         extra=extra,
                     )
                 except (TypeError, ValueError) as exc:
@@ -235,18 +245,18 @@ def _metadata_for_group(
     for record in records:
         for rank, value in record.taxonomy:
             taxonomy_by_rank[rank].add(value)
-    conflicts = {rank: values for rank, values in taxonomy_by_rank.items() if len(values) > 1}
+    conflicts = {
+        rank: values
+        for rank, values in taxonomy_by_rank.items()
+        if len({value.casefold() for value in values}) > 1
+    }
     if conflicts:
         detail = "; ".join(
             f"{rank}={sorted(values)!r}" for rank, values in sorted(conflicts.items())
         )
         raise InputError(f"Genome group {genome_id!r} has inconsistent taxonomy: {detail}")
-    taxonomy = tuple(
-        (rank, next(iter(values))) for rank, values in sorted(taxonomy_by_rank.items())
-    )
-    accession_values = {
-        record.accession_version for record in records if record.accession_version is not None
-    }
+    taxonomy = tuple((rank, min(values)) for rank, values in sorted(taxonomy_by_rank.items()))
+    accession_values = {record.accession_version for record in records}
     accession_version = next(iter(accession_values)) if len(accession_values) == 1 else None
     extra_common: dict[str, str] = {}
     if records:
@@ -313,7 +323,7 @@ def _load_labeled_contigs(
                 sequence_id=contig.sequence_id,
                 genome_id=contig.sequence_id,
                 label=label,
-                accession_version=contig.sequence_id,
+                accession_version=None,
                 release_date=None,
                 topology="linear",
                 taxonomy=(),
@@ -325,16 +335,7 @@ def _load_labeled_contigs(
                 f"but it was supplied via --{label.value}"
             )
         if record.label is None:
-            record = MetadataRecord(
-                sequence_id=record.sequence_id,
-                genome_id=record.genome_id,
-                label=label,
-                accession_version=record.accession_version,
-                release_date=record.release_date,
-                topology=record.topology,
-                taxonomy=record.taxonomy,
-                extra=record.extra,
-            )
+            record = replace(record, label=label)
         joined.append(
             (
                 replace(
@@ -354,7 +355,10 @@ def _load_labeled_contigs(
 def _merge_same_class_duplicate_metadata(duplicates: list[Genome]) -> Genome:
     """Choose an earliest-evidence representative and preserve merge provenance."""
 
-    taxonomy_signatures = {genome.metadata.taxonomy for genome in duplicates}
+    taxonomy_signatures = {
+        tuple((rank, value.casefold()) for rank, value in genome.metadata.taxonomy)
+        for genome in duplicates
+    }
     if len(taxonomy_signatures) != 1:
         identifiers = ", ".join(sorted(genome.genome_id for genome in duplicates))
         raise InputError(
@@ -427,6 +431,10 @@ def load_reference_catalog(
     deterministically removed according to ``duplicate_policy``.
     """
 
+    try:
+        duplicate_policy = DuplicatePolicy(duplicate_policy)
+    except (TypeError, ValueError) as error:
+        raise InputError("duplicate_policy must be 'error' or 'drop'") from error
     metadata = read_metadata(metadata_path) if metadata_path is not None else None
     virus_rows, virus_files = _load_labeled_contigs(virus_paths, Label.VIRUS, metadata)
     host_rows, host_files = _load_labeled_contigs(host_paths, Label.HOST, metadata)
@@ -486,25 +494,31 @@ def load_reference_catalog(
         except (TypeError, ValueError) as exc:
             raise InputError(f"Invalid genome group {genome_id!r}: {exc}") from exc
 
-    raw_digest_groups: dict[str, list[Genome]] = defaultdict(list)
+    raw_digest_groups: dict[str, list[tuple[Genome, str]]] = defaultdict(list)
     digest_groups: dict[str, list[Genome]] = defaultdict(list)
+    mixed_topology_ids: list[str] = []
     for genome in genomes:
         raw_digest = deterministic_topology_agnostic_genome_hash(genome.contigs)
-        raw_digest_groups[raw_digest].append(genome)
-        digest_groups[genome.digest].append(genome)
+        digest = genome.digest
+        raw_digest_groups[raw_digest].append((genome, digest))
+        digest_groups[digest].append(genome)
     for raw_digest, exact_matches in sorted(raw_digest_groups.items()):
-        exact_labels = {genome.label for genome in exact_matches}
+        if len(exact_matches) < 2:
+            continue
+        exact_labels = {genome.label for genome, _ in exact_matches}
         if len(exact_labels) > 1:
             ids = ", ".join(
                 f"{genome.genome_id} ({genome.label.value}, "
                 f"{','.join(sorted({contig.topology for contig in genome.contigs}))})"
-                for genome in sorted(exact_matches, key=lambda item: item.genome_id)
+                for genome, _ in exact_matches
             )
             raise InputError(
                 "Cross-class content conflict: topology-agnostic identical/"
                 "reverse-complement-equivalent genome content is labeled both virus and host: "
                 f"{ids}; audit digest {raw_digest}"
             )
+        if len({digest for _, digest in exact_matches}) > 1:
+            mixed_topology_ids.extend(genome.genome_id for genome, _ in exact_matches)
     kept: list[Genome] = []
     exclusions: list[ReferenceExclusion] = []
     for digest, duplicates in sorted(digest_groups.items()):
@@ -544,8 +558,19 @@ def load_reference_catalog(
         )
     kept.sort(key=lambda genome: (genome.label.value, genome.genome_id))
     source_files = tuple(sorted(set(virus_files + host_files), key=lambda path: path.as_posix()))
+    warnings: tuple[str, ...] = ()
+    if mixed_topology_ids:
+        preview = ", ".join(sorted(mixed_topology_ids)[:5])
+        warning = (
+            f"{len(mixed_topology_ids)} input genomes share same-class sequence content "
+            f"across different topology declarations, including {preview}. "
+            "Topology-specific groups can enter separate partitions. Verify the annotations."
+        )
+        warnings = (warning,)
+        LOGGER.warning("%s", warning)
     return ReferenceCatalog(
         genomes=tuple(kept),
         source_files=source_files,
         exclusions=tuple(sorted(exclusions, key=lambda item: item.genome_id)),
+        warnings=warnings,
     )

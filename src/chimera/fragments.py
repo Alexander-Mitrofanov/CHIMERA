@@ -95,7 +95,7 @@ def _validated_genomes(genomes: Iterable[Genome]) -> tuple[Genome, ...]:
             "genome IDs must be unique before fragment generation; duplicates: "
             + ", ".join(duplicates)
         )
-    return tuple(sorted(materialized, key=lambda genome: (genome.genome_id, genome.digest)))
+    return tuple(sorted(materialized, key=lambda genome: genome.genome_id))
 
 
 def _validated_lengths(fragment_lengths: Iterable[int]) -> tuple[int, ...]:
@@ -144,7 +144,8 @@ def _preflight_lengths(genomes: Sequence[Genome], lengths: Sequence[int]) -> Non
 
 def _balanced_length_counts(
     *,
-    genome: Genome,
+    genome_id: str,
+    genome_digest: str,
     lengths: Sequence[int],
     fragments_per_genome: int,
     seed: int,
@@ -153,7 +154,7 @@ def _balanced_length_counts(
     counts = dict.fromkeys(lengths, quotient)
     remainder_order = list(lengths)
     random.Random(
-        derive_seed(seed, "fragment-length-balance-v1", genome.genome_id, genome.digest)
+        derive_seed(seed, "fragment-length-balance-v1", genome_id, genome_digest)
     ).shuffle(remainder_order)
     for length in remainder_order[:remainder]:
         counts[length] += 1
@@ -167,7 +168,7 @@ def _coordinate_space(
     eligible = tuple(
         sorted(
             (contig for contig in genome.contigs if contig.length >= fragment_length),
-            key=lambda contig: (contig.sequence_id, contig.digest),
+            key=lambda contig: contig.sequence_id,
         )
     )
     cumulative_ends: list[int] = []
@@ -309,7 +310,8 @@ def generate_fragments(
         genome_digest = genome.digest
         contig_digests = {contig.sequence_id: contig.digest for contig in genome.contigs}
         counts = _balanced_length_counts(
-            genome=genome,
+            genome_id=genome.genome_id,
+            genome_digest=genome_digest,
             lengths=lengths,
             fragments_per_genome=fragments_per_genome,
             seed=seed,
@@ -342,7 +344,9 @@ def generate_fragments(
                     if end <= contig.length:
                         forward_sequence = contig.sequence[start:end]
                     else:
-                        forward_sequence = (contig.sequence + contig.sequence)[start:end]
+                        forward_sequence = (
+                            contig.sequence[start:] + contig.sequence[: end - contig.length]
+                        )
                     if _ambiguous_fraction(forward_sequence) <= ambiguity_limit:
                         break
                 else:

@@ -6,13 +6,12 @@ import argparse
 import json
 import logging
 import sys
-import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
 from . import __version__
-from .config import BenchmarkConfig
+from .config import BenchmarkConfig, load_toml_mapping
 from .errors import ChimeraError, ConfigurationError, IntegrityError
 
 LOGGER = logging.getLogger("chimera")
@@ -25,7 +24,17 @@ class _ArgumentParser(argparse.ArgumentParser):
 
 
 def _path(value: str) -> Path:
-    return Path(value).expanduser()
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _reference_path(value: str) -> Path:
+    # Path("") means the working directory, which would recursively import unrelated data.
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must be a non-empty FASTA file or directory path")
+    return _path(value)
 
 
 def _fraction(value: str) -> float:
@@ -56,7 +65,7 @@ def _add_generation_arguments(
         "--virus",
         dest="virus_paths",
         action="append",
-        type=_path,
+        type=_reference_path,
         metavar="FASTA_OR_DIR",
         default=argparse.SUPPRESS,
         help="Viral FASTA file/directory; repeat for multiple inputs.",
@@ -65,7 +74,7 @@ def _add_generation_arguments(
         "--host",
         dest="host_paths",
         action="append",
-        type=_path,
+        type=_reference_path,
         metavar="FASTA_OR_DIR",
         default=argparse.SUPPRESS,
         help="Host/non-viral FASTA file/directory; repeat for multiple inputs.",
@@ -308,8 +317,12 @@ def build_parser() -> argparse.ArgumentParser:
     inspect = subparsers.add_parser(
         "inspect", help="Preflight references and print their normalized inventory."
     )
-    inspect.add_argument("--virus", dest="virus_paths", action="append", required=True, type=_path)
-    inspect.add_argument("--host", dest="host_paths", action="append", required=True, type=_path)
+    inspect.add_argument(
+        "--virus", dest="virus_paths", action="append", required=True, type=_reference_path
+    )
+    inspect.add_argument(
+        "--host", dest="host_paths", action="append", required=True, type=_reference_path
+    )
     inspect.add_argument("--metadata", dest="metadata_path", type=_path)
     inspect.add_argument("--duplicate-policy", choices=("error", "drop"), default="error")
     inspect.add_argument("--json", action="store_true")
@@ -328,26 +341,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_toml_mapping(path: Path) -> dict[str, Any]:
-    try:
-        with path.open("rb") as handle:
-            document = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigurationError(f"Cannot read TOML configuration {path}: {exc}") from exc
-    section = document.get("benchmark", document)
-    if not isinstance(section, dict):
-        raise ConfigurationError("TOML [benchmark] must be a table")
-    return dict(section)
-
-
 def _config_from_namespace(args: argparse.Namespace) -> BenchmarkConfig:
     values: dict[str, Any] = {}
     config_path: Path | None = getattr(args, "config", None)
     base_dir = Path.cwd()
     if config_path is not None:
-        config_path = config_path.resolve()
-        values.update(_load_toml_mapping(config_path))
-        base_dir = config_path.parent
+        values, base_dir = load_toml_mapping(config_path)
     cli_values = vars(args).copy()
     for key in (
         "command",
@@ -360,13 +359,13 @@ def _config_from_namespace(args: argparse.Namespace) -> BenchmarkConfig:
         "similarity_low",
     ):
         cli_values.pop(key, None)
-    # CLI paths are relative to the invocation directory, not to a config file.
+    # Anchor CLI paths in the invocation directory. Preserve symlinks for validation.
     for key in ("virus_paths", "host_paths"):
         if key in cli_values:
-            cli_values[key] = [path.resolve() for path in cli_values[key]]
+            cli_values[key] = [path.absolute() for path in cli_values[key]]
     for key in ("metadata_path", "similarity_table", "output_dir"):
         if key in cli_values:
-            cli_values[key] = cli_values[key].resolve()
+            cli_values[key] = cli_values[key].absolute()
     values.update(cli_values)
     band_keys = {
         "high": getattr(args, "similarity_high", None),

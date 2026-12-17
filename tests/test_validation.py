@@ -10,13 +10,14 @@ import random
 import shutil
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
 import chimera.validation as validation_module
-from chimera.config import BenchmarkConfig, SplitKind
+from chimera.config import BenchmarkConfig, DuplicatePolicy, SplitKind
 from chimera.errors import IntegrityError
 from chimera.fasta import read_fasta, write_fasta
 from chimera.models import (
@@ -52,6 +53,17 @@ def test_corrupt_gzip_is_an_integrity_error_even_with_updated_checksums(bundle, 
     write_checksums(bundle)
 
     with pytest.raises(IntegrityError, match=path.name):
+        validate_bundle(bundle)
+
+
+def test_empty_stratum_requires_real_gzip_stream(bundle: Path) -> None:
+    directory = bundle / "similarity_filtered/test_strata"
+    empty = next(
+        file for file in directory.glob("*.fasta.gz") if not gzip.decompress(file.read_bytes())
+    )
+    empty.write_bytes(b"")
+    _refresh_checksums(bundle)
+    with pytest.raises(IntegrityError, match="Cannot validate FASTA"):
         validate_bundle(bundle)
 
 
@@ -279,6 +291,21 @@ def test_root_manifest_missing_schema_required_field_is_rejected(bundle: Path) -
         validate_bundle(bundle)
 
 
+@pytest.mark.parametrize("change", ["grouping", "coordinates"])
+def test_manifest_cannot_misdescribe_the_data_model(bundle: Path, change: str) -> None:
+    def corrupt(document):
+        model = document["data_model"]
+        if change == "grouping":
+            model["grouping"] = "filename"
+        else:
+            model["coordinate_semantics"]["linear"] = "one-based inclusive"
+
+    _rewrite_json(bundle / "manifest.json", corrupt)
+    _refresh_checksums(bundle)
+    with pytest.raises(IntegrityError, match="data_model disagrees"):
+        validate_bundle(bundle)
+
+
 def test_bad_bundle_marker_is_rejected_after_checksum_refresh(bundle: Path) -> None:
     (bundle / ".chimera-bundle").write_text("urn:chimera:benchmark-bundle:999\n", encoding="ascii")
     _refresh_checksums(bundle)
@@ -296,11 +323,73 @@ def test_signed_extra_root_artifact_is_rejected_as_noncanonical(bundle: Path) ->
 
 
 @pytest.mark.parametrize(
+    "relative",
+    [
+        "source-sequences.fasta.gz",
+        "genome_holdout/train.fasta.gz",
+        "similarity_filtered/candidate_test.fasta.gz",
+    ],
+)
+def test_fasta_descriptions_can_leak_labels_even_when_ids_match(
+    bundle: Path, relative: str
+) -> None:
+    def add_label(records: list[Contig]) -> None:
+        records[0] = replace(records[0], description="label=virus")
+
+    _rewrite_fasta(bundle / relative, add_label)
+    _refresh_checksums(bundle)
+    with pytest.raises(IntegrityError, match="FASTA headers must contain only"):
+        validate_bundle(bundle)
+
+
+@pytest.mark.parametrize(
+    ("relative", "field", "value"),
+    [
+        ("random_fragment/test", "similarity_bin", "high_similarity"),
+        ("genome_holdout/test", "max_train_similarity", "0.5"),
+        ("similarity_filtered/train", "nearest_train_genome_id", "v_old"),
+    ],
+)
+def test_non_candidate_truth_must_not_claim_evidence(
+    bundle: Path, relative: str, field: str, value: str
+) -> None:
+    def corrupt(rows: list[dict[str, str]]) -> None:
+        rows[0][field] = value
+
+    _rewrite_tsv(bundle / f"{relative}.truth.tsv.gz", corrupt)
+    _refresh_checksums(bundle)
+    with pytest.raises(IntegrityError, match="non-candidate truth"):
+        validate_bundle(bundle)
+
+
+def test_candidate_statistics_are_specific_to_similarity(bundle: Path) -> None:
+    def corrupt(document: dict[str, Any]) -> None:
+        document["candidate_test"] = document["test"]
+
+    _sync_split_manifest(bundle, SplitKind.GENOME, corrupt)
+    _refresh_checksums(bundle)
+    with pytest.raises(IntegrityError, match="candidate_test statistics"):
+        validate_bundle(bundle)
+
+
+def test_truthy_number_cannot_replace_boolean_split_parameter(bundle: Path) -> None:
+    def corrupt(document: dict[str, Any]) -> None:
+        document["parameters"]["diagnostic_only"] = 1
+
+    _sync_split_manifest(bundle, SplitKind.RANDOM, corrupt)
+    _refresh_checksums(bundle)
+    with pytest.raises(IntegrityError, match="random parameters"):
+        validate_bundle(bundle)
+
+
+@pytest.mark.parametrize(
     ("field", "replacement", "message"),
     [
         ("release_date", "2099-01-01", "Genome-level release_date"),
         ("topology", "circular", "source sequence digest is incorrect"),
         ("taxonomy", '{"family":"Forged"}', "Genome taxonomy"),
+        ("metadata_extra", '{"batch":"forged"}', "Genome metadata_extra"),
+        ("metadata_extra", '{"invalid key":"sample"}', "Invalid source inventory metadata"),
     ],
 )
 def test_false_per_sequence_semantics_are_rejected(
@@ -413,7 +502,23 @@ def test_missing_assigned_genome_is_rejected_even_with_adjusted_statistics(bundl
     _sync_split_manifest(bundle, kind, adjust_manifest)
     _refresh_checksums(bundle)
 
-    with pytest.raises(IntegrityError, match="emitted fragment IDs/order disagree"):
+    with pytest.raises(IntegrityError, match="emitted fragment count disagrees"):
+        validate_bundle(bundle)
+
+
+def test_impossible_fragment_count_fails_before_sampler_replay(
+    bundle: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_replay(*args: object, **kwargs: object) -> None:
+        pytest.fail("The sampler must not run when the declared record count is inconsistent")
+
+    monkeypatch.setattr(validation_module, "generate_fragments", unexpected_replay)
+    _rewrite_json(
+        bundle / "resolved-config.json", lambda doc: doc.update(fragments_per_genome=10**9)
+    )
+    _refresh_checksums(bundle)
+    with pytest.raises(IntegrityError, match="emitted fragment count disagrees"):
         validate_bundle(bundle)
 
 
@@ -552,6 +657,80 @@ def test_root_exclusion_count_is_authenticated(bundle: Path) -> None:
 
     with pytest.raises(IntegrityError, match="preflight_exclusions disagrees"):
         validate_bundle(bundle)
+
+
+@pytest.fixture
+def grouped_bundle(tmp_path: Path) -> Path:
+    virus = tmp_path / "viruses.fna"
+    host = tmp_path / "hosts.fna"
+    metadata = tmp_path / "metadata.tsv"
+    virus.write_text(
+        f">v1\n{_dna(1)}\n>v2\n{_dna(2)}\n>copy1\n{_dna(1)}\n>copy2\n{_dna(2)}\n>v3\n{_dna(5)}\n",
+        encoding="utf-8",
+    )
+    host.write_text(f">h1\n{_dna(3)}\n>h2\n{_dna(4)}\n", encoding="utf-8")
+    metadata.write_text(
+        "sequence_id\tgenome_id\taccession_version\trelease_date\tfamily\tbatch\n"
+        "v1\toriginal\tA.1\t2020-01-01\tAlpha\tB\n"
+        "v2\toriginal\t\t2021-01-01\talpha\tB\n"
+        "copy1\tcopy\tC.1\t2022-01-01\tAlpha\tC\n"
+        "copy2\tcopy\tD.1\t2022-01-01\tAlpha\tD\n"
+        "v3\tother-virus\t\t\t\t\n"
+        "h1\thost-A\t\t\t\t\n"
+        "h2\thost-B\t\t\t\t\n",
+        encoding="utf-8",
+    )
+    config = BenchmarkConfig(
+        virus_paths=(virus,),
+        host_paths=(host,),
+        metadata_path=metadata,
+        output_dir=tmp_path / "grouped",
+        splits=(SplitKind.RANDOM,),
+        duplicate_policy=DuplicatePolicy.DROP,
+        fragment_lengths=(31,),
+        fragments_per_genome=4,
+    )
+    generate_benchmark(config)
+    return config.output_dir
+
+
+def test_grouped_accession_requires_every_segment_to_agree(grouped_bundle: Path) -> None:
+    def corrupt(rows: list[dict[str, str]]) -> None:
+        original = next(row for row in rows if row["genome_id"] == "original")
+        assert original["accession_version"] == ""
+        assert json.loads(original["taxonomy"]) == {"family": "Alpha"}
+        assert json.loads(original["metadata_extra"])["batch"] == "B"
+        original["accession_version"] = "A.1"
+
+    _rewrite_tsv(grouped_bundle / "references.tsv", corrupt)
+    _refresh_checksums(grouped_bundle)
+    with pytest.raises(IntegrityError, match="Genome-level accession_version"):
+        validate_bundle(grouped_bundle)
+
+
+def test_duplicate_exclusion_must_agree_with_resolved_policy(grouped_bundle: Path) -> None:
+    _rewrite_json(
+        grouped_bundle / "resolved-config.json", lambda doc: doc.update(duplicate_policy="error")
+    )
+    _refresh_checksums(grouped_bundle)
+    with pytest.raises(IntegrityError, match="duplicate_policy"):
+        validate_bundle(grouped_bundle)
+
+
+@pytest.mark.parametrize(
+    ("release", "message"),
+    [
+        ("2019-01-01", "earliest release"),
+        ("2023-01-01", "metadata_extra"),
+    ],
+)
+def test_duplicate_release_must_agree_with_provenance_and_earliest_choice(
+    grouped_bundle: Path, release: str, message: str
+) -> None:
+    _rewrite_tsv(grouped_bundle / "excluded.tsv", lambda rows: rows[0].update(release_date=release))
+    _refresh_checksums(grouped_bundle)
+    with pytest.raises(IntegrityError, match=message):
+        validate_bundle(grouped_bundle)
 
 
 def test_root_exclusion_fields_are_authenticated(bundle: Path) -> None:
@@ -768,6 +947,24 @@ def test_similarity_evidence_is_recomputed_from_resolved_inputs(bundle: Path) ->
         validate_bundle(bundle)
 
 
+def test_configured_external_snapshot_cannot_be_ignored_by_builtin_split(bundle: Path) -> None:
+    snapshot = bundle / "similarity_filtered/external-similarity.tsv"
+    snapshot.write_text("invalid evidence\n", encoding="utf-8")
+    content_id = f"sha256:{hashlib.sha256(snapshot.read_bytes()).hexdigest()}"
+    _rewrite_json(
+        bundle / "resolved-config.json", lambda doc: doc.update(similarity_table=content_id)
+    )
+    _rewrite_json(
+        bundle / "manifest.json",
+        lambda doc: doc["references"]["inputs"].append(
+            _input_receipt(content_id, "external_similarity_table")
+        ),
+    )
+    _refresh_checksums(bundle)
+    with pytest.raises(IntegrityError, match="cannot reproduce split plan"):
+        validate_bundle(bundle)
+
+
 def test_similarity_candidate_truth_must_match_assignments(bundle: Path) -> None:
     split_dir = bundle / SplitKind.SIMILARITY.directory_name
 
@@ -926,10 +1123,11 @@ def test_validation_fraction_parser_rejects_invalid_values(
         )
 
 
-def test_validation_date_parser_rejects_non_iso_date(tmp_path: Path) -> None:
+@pytest.mark.parametrize("value", ["08/08/2026", "20260808", "2026-W32-6"])
+def test_validation_date_parser_rejects_non_iso_date(tmp_path: Path, value: str) -> None:
     with pytest.raises(IntegrityError, match="ISO YYYY-MM-DD"):
         validation_module._parse_date(
-            "08/08/2026",
+            value,
             path=tmp_path / "row.tsv",
             line_number=2,
             field="release_date",
@@ -985,6 +1183,9 @@ def test_validation_json_list_parser_rejects_ambiguous_values(
 def test_validation_json_reader_rejects_malformed_documents(tmp_path: Path) -> None:
     cases = (
         ('{"key":1,"key":2}', "duplicate JSON key"),
+        ('{"key":NaN}', "non-finite JSON number"),
+        ('{"key":[Infinity]}', "non-finite JSON number"),
+        ('{"key":1e9999}', "non-finite JSON number"),
         ("{", "Cannot read JSON object"),
         ("[]", "top-level JSON value must be an object"),
     )
@@ -998,12 +1199,25 @@ def test_validation_json_reader_rejects_malformed_documents(tmp_path: Path) -> N
         validation_module._read_json(tmp_path / "missing.json")
 
 
+def test_large_grouped_inventory_round_trips_and_restores_csv_limit(tmp_path: Path) -> None:
+    path = tmp_path / "references.tsv"
+    ids = json.dumps([f"contig-{index:010}" for index in range(7300)])
+    original = csv.field_size_limit()
+    write_tsv(path, [{"sequence_ids": ids}], ("sequence_ids",))
+    assert validation_module._read_tsv(path, ("sequence_ids",)) == ({"sequence_ids": ids},)
+    assert csv.field_size_limit() == original
+    with pytest.raises(IntegrityError, match="missing required"):
+        validation_module._read_tsv(path, ("missing",))
+    assert csv.field_size_limit() == original
+
+
 def test_validation_tsv_reader_rejects_structural_corruption(tmp_path: Path) -> None:
     cases = (
         ("required\trequired\nvalue\tvalue\n", "duplicate columns"),
         ("other\nvalue\n", "missing required column"),
         ("required\nvalue\textra\n", "more fields than the header"),
         ("required\toptional\nvalue\n", "fewer fields than the header"),
+        ("required\tundeclared\n", "unexpected column"),
         ('required\n"unterminated\n', "unexpected end"),
     )
     for index, (content, message) in enumerate(cases):
@@ -1185,6 +1399,8 @@ def test_validation_input_receipt_links_reject_every_mismatch(tmp_path: Path) ->
         ("receipts", "reference input receipts disagree"),
         ("metadata", "metadata input provenance disagrees"),
         ("similarity", "similarity input provenance disagrees"),
+        ("unused", "no retained sequence"),
+        ("missing_metadata", "input metadata receipt is absent"),
     )
     for case, message in cases:
         manifest = json.loads(json.dumps(base_manifest))
@@ -1202,8 +1418,11 @@ def test_validation_input_receipt_links_reject_every_mismatch(tmp_path: Path) ->
             manifest["references"]["inputs"].append(_input_receipt(extra_id))
         elif case == "metadata":
             current_config = config(metadata_path=Path(metadata_id))
-        else:
+        elif case == "similarity":
             current_config = config(similarity_table=Path(similarity_id))
+        elif case == "unused":
+            current_config = config(virus_paths=(Path(virus_id), Path(extra_id)))
+            manifest["references"]["inputs"].append(_input_receipt(extra_id))
         with pytest.raises(IntegrityError, match=message):
             validation_module._validate_input_inventory_links(
                 tmp_path,
@@ -1607,6 +1826,27 @@ def test_validation_source_inventory_reader_checks_independent_semantics(
     )
     for rows, contigs, references, message in cases:
         validate(rows, contigs, references, message)
+
+    same_content = Contig(sequence_id="host-sequence", sequence="A", topology="circular")
+    validate(
+        [
+            _source_row(),
+            _source_row(
+                sequence_id="host-sequence", genome_id="genome-b", label="host", topology="circular"
+            ),
+        ],
+        [base_contig, same_content],
+        {
+            "genome-a": base_reference,
+            "genome-b": _reference(
+                genome_id="genome-b",
+                label="host",
+                sequence_ids=frozenset({"host-sequence"}),
+                digest=deterministic_genome_hash((same_content,)),
+            ),
+        },
+        "Cross-class content conflict ignoring topology",
+    )
 
     conflicting_contigs = [
         Contig(

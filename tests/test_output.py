@@ -26,6 +26,7 @@ from chimera.output import (
     json_ready,
     reference_rows,
     sequence_rows,
+    sha256_file,
     summarize_split_truth,
     truth_rows,
     verify_checksums,
@@ -78,6 +79,12 @@ def test_json_ready_supports_provenance_types_and_rejects_unknown_values(tmp_pat
     }
     with pytest.raises(TypeError, match="Cannot serialize provenance"):
         json_ready(object())
+
+
+@pytest.mark.parametrize("container", [set, frozenset])
+def test_json_ready_canonicalizes_unordered_collections_without_sorting_lists(container):
+    assert json_ready(container([8, 1, 5])) == [1, 5, 8]
+    assert json_ready(["second", "first"]) == ["second", "first"]
 
 
 def test_truth_serialization_hashes_only_used_genomes_once(monkeypatch):
@@ -137,6 +144,16 @@ def test_gzip_tsv_is_byte_reproducible_and_readable(tmp_path):
     assert first.read_bytes() == second.read_bytes()
     with gzip.open(first, "rt", encoding="utf-8") as handle:
         assert handle.read() == "a\tb\nx\t1\n"
+
+
+@pytest.mark.parametrize("suffix", [".tsv", ".tsv.gz"])
+def test_tsv_writer_rejects_unexpected_columns_without_replacing_prior_data(tmp_path, suffix):
+    destination = tmp_path / f"data{suffix}"
+    write_tsv(destination, [{"id": 1}], ("id",))
+    expected = destination.read_bytes()
+    with pytest.raises(ValueError, match="misspelled"):
+        write_tsv(destination, [{"id": 2, "misspelled": "lost"}], ("id",))
+    assert destination.read_bytes() == expected
 
 
 def test_reference_and_truth_rows_preserve_provenance_but_ids_are_opaque():
@@ -231,6 +248,13 @@ def test_checksum_manifest_detects_corruption(tmp_path):
         verify_checksums(tmp_path)
 
 
+@pytest.mark.parametrize("chunk_size", [0, -1, True, 0.1])
+def test_hashing_refuses_chunk_sizes_that_could_skip_or_misread_bytes(tmp_path, chunk_size):
+    source = write_text(tmp_path / "source.txt", "nonempty")
+    with pytest.raises(ValueError, match="chunk_size"):
+        sha256_file(source, chunk_size=chunk_size)
+
+
 def test_checksum_manifest_rejects_path_escape(tmp_path):
     write_text(tmp_path / "a.txt", "content")
     (tmp_path / "checksums.sha256").write_text("0" * 64 + "  ../outside\n")
@@ -284,6 +308,8 @@ def test_checksum_manifest_rejects_duplicate_and_unsorted_rows(tmp_path):
         (r"nested\a.txt", "canonical POSIX"),
         ("/absolute/a.txt", "absolute checksum paths"),
         ("C:/absolute/a.txt", "absolute checksum paths"),
+        ("C:a.txt", "absolute checksum paths"),
+        (".", "canonical POSIX"),
     ],
 )
 def test_checksum_manifest_rejects_noncanonical_paths(tmp_path, recorded_path, message):
@@ -451,16 +477,33 @@ def test_checksum_verifier_wraps_missing_manifest(tmp_path):
 
 def test_checksum_writer_wraps_bundle_enumeration_failure(tmp_path, monkeypatch):
     write_text(tmp_path / "a.txt", "content")
-    original_rglob = Path.rglob
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    write_checksums(tmp_path)
+    original_iterdir = Path.iterdir
 
-    def failing_rglob(path, pattern):
-        if path == tmp_path.resolve():
+    def failing_iterdir(path):
+        if path == nested:
             raise OSError("enumeration failed")
-        return original_rglob(path, pattern)
+        return original_iterdir(path)
 
-    monkeypatch.setattr(Path, "rglob", failing_rglob)
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
     with pytest.raises(IntegrityError, match="Cannot enumerate bundle"):
         write_checksums(tmp_path)
+    with pytest.raises(IntegrityError, match="Cannot enumerate bundle"):
+        verify_checksums(tmp_path)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX named pipes")
+@pytest.mark.parametrize("name", ["execution.json", "other"])
+def test_checksum_writer_and_validator_reject_special_files_even_if_excluded(tmp_path, name):
+    write_text(tmp_path / "a.txt", "content")
+    write_checksums(tmp_path)
+    os.mkfifo(tmp_path / name)
+    with pytest.raises(IntegrityError, match="non-regular file"):
+        write_checksums(tmp_path)
+    with pytest.raises(IntegrityError, match="non-regular file"):
+        verify_checksums(tmp_path)
 
 
 def test_split_truth_summary_is_sorted_and_counts_labels():

@@ -51,6 +51,40 @@ def test_corrupt_gzip_has_a_contextual_fasta_error(tmp_path, damage):
         read_fasta(path)
 
 
+def test_discovery_rejects_partial_inventory_after_subdirectory_error(tmp_path, monkeypatch):
+    (tmp_path / "readable.fa").write_text(">first\nACGT\n", encoding="utf-8")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    original = Path.iterdir
+
+    def unreadable(path):
+        if path == nested:
+            raise PermissionError("cannot list nested")
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", unreadable)
+    with pytest.raises(FastaDiscoveryError, match=r"Cannot enumerate FASTA inputs.*nested"):
+        discover_fasta_files(tmp_path)
+
+
+def test_discovery_deduplicates_linked_files_and_does_not_follow_directory_loops(tmp_path):
+    regular = tmp_path / "record.fa"
+    regular.write_text(">first\nACGT\n", encoding="utf-8")
+    (tmp_path / "alias.fa").symlink_to(regular)
+    (tmp_path / "directory.fa").symlink_to(tmp_path, target_is_directory=True)
+    assert discover_fasta_files(tmp_path) == (regular.resolve(),)
+    (tmp_path / "absent.fa").symlink_to(tmp_path / "missing.fa")
+    with pytest.raises(FastaDiscoveryError, match=r"Cannot enumerate FASTA inputs.*absent.fa"):
+        discover_fasta_files(tmp_path)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX named pipes")
+def test_discovery_rejects_named_pipe_with_fasta_suffix(tmp_path):
+    os.mkfifo(tmp_path / "pipe.fa")
+    with pytest.raises(FastaDiscoveryError, match="not a regular file"):
+        discover_fasta_files(tmp_path)
+
+
 class ModelTests(unittest.TestCase):
     def test_iupac_normalization_and_reverse_complement(self) -> None:
         self.assertEqual(

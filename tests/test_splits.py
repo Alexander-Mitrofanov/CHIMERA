@@ -407,6 +407,40 @@ def test_temporal_auto_cutoff_is_viable_and_input_order_independent() -> None:
         assert any(item.label is label for item in first.test)
 
 
+@pytest.mark.parametrize("fraction", [0.1, 0.25, 0.5, 0.62, 0.85])
+@pytest.mark.parametrize("seed", [1, 42])
+def test_automatic_temporal_selection_matches_exhaustive_group_counts(fraction, seed):
+    sources = _temporal_genomes()
+    # One member of a dated group is undated. It contributes to neither side.
+    sources += (replace(sources[0], genome_id="other", metadata=_metadata()),)
+    dated = [item for item in sources if item.metadata.release_date is not None]
+    dates = {
+        source.genome_id: min(
+            item.metadata.release_date for item in dated if item.digest == source.digest
+        )
+        for source in dated
+    }
+    scores = []
+    for cutoff in sorted(set(dates.values())):
+        test = [item for item in dated if dates[item.genome_id] > cutoff]
+        fractions = [
+            sum(item.label == label for item in test) / sum(item.label == label for item in dated)
+            for label in Label
+        ]
+        if all(0 < share < 1 for share in fractions):
+            scores.append(
+                (
+                    sum(abs(share - fraction) for share in fractions),
+                    abs(len(test) / len(dated) - fraction),
+                    split_module._semantic_rank(seed, "temporal-cutoff", cutoff.isoformat()),
+                    cutoff,
+                )
+            )
+    plan = temporal_holdout(sources, missing_metadata="exclude", seed=seed, test_fraction=fraction)
+    assert plan.parameters["release_date"] == min(scores)[-1]
+    assert plan.excluded_ids == {"other", "virus-undated"}
+
+
 def test_temporal_missing_metadata_error_is_actionable() -> None:
     with pytest.raises(ConfigurationError, match="lack release_date"):
         temporal_holdout(_temporal_genomes(), missing_metadata=MissingMetadataPolicy.ERROR)
@@ -542,6 +576,8 @@ def test_auto_taxon_selection_is_semantically_seeded() -> None:
         ({"taxonomy_rank": ""}, "taxonomy_rank"),
         ({"taxonomy_rank": "viral family"}, "taxonomy_rank"),
         ({"auto_holdout_count": 0}, "auto_holdout_count"),
+        ({"auto_holdout_count": 1.5}, "auto_holdout_count"),
+        ({"holdout_taxa": (None,)}, "taxon names"),
         ({"auto_holdout_count": True}, "auto_holdout_count"),
         ({"holdout_taxa": ("",)}, "blank names"),
     ],
@@ -561,6 +597,12 @@ def test_taxonomic_holdout_normalizes_duplicate_requested_names() -> None:
         test_fraction=0.5,
     )
     assert plan.parameters["holdout_taxa"] == ("Alpha",)
+    assert (
+        taxonomic_holdout(
+            _taxonomy_genomes(include_missing=False), holdout_taxa="Alpha", test_fraction=0.5
+        )
+        == plan
+    )
 
 
 def test_taxonomic_holdout_rejects_missing_or_insufficient_taxonomy() -> None:
@@ -793,8 +835,10 @@ def test_similarity_split_rejects_an_incomplete_candidate_audit(
     [
         ({"similarity_k": True}, ConfigurationError, "similarity_k"),
         ({"similarity_k": 0}, ConfigurationError, "similarity_k"),
+        ({"similarity_k": 5.5}, ConfigurationError, "similarity_k"),
         ({"sketch_size": True}, ConfigurationError, "sketch_size"),
         ({"sketch_size": 0}, ConfigurationError, "sketch_size"),
+        ({"sketch_size": 100.5}, ConfigurationError, "sketch_size"),
         ({"max_train_similarity": float("nan")}, ConfigurationError, "max_train_similarity"),
         ({"max_train_similarity": 1.1}, ConfigurationError, "max_train_similarity"),
         ({"min_similarity_coverage": float("inf")}, ConfigurationError, "min_similarity_coverage"),
@@ -949,6 +993,22 @@ def test_similarity_validator_rejects_corrupted_protocol_states() -> None:
         "training genome carries test similarity evidence",
     )
     assert_rejected(
+        replace(training, similarity_coverage=0.7),
+        "training genome carries test similarity evidence",
+    )
+    assert_rejected(
+        replace(training, similarity_bin="low_similarity"),
+        "training genome carries test similarity evidence",
+    )
+    undetected = replace(
+        candidate,
+        nearest_train_genome_id=None,
+        max_train_similarity=None,
+        similarity_bin="no_detectable_match",
+        similarity_coverage=0.3,
+    )
+    assert_rejected(undetected, "without a detection")
+    assert_rejected(
         replace(candidate, similarity_method=None),
         "lacks a similarity result",
     )
@@ -999,6 +1059,37 @@ def test_similarity_validator_rejects_corrupted_protocol_states() -> None:
         strict_gate_similarity=0.98,
     )
     assert_rejected(retained_despite_gate, "violates strict similarity gate")
+    assert_rejected(
+        replace(
+            retained_despite_gate, partition=SplitPartition.EXCLUDED, strict_gate_similarity=0.97
+        ),
+        "Qualifying maximum hit disagrees",
+    )
+    assert_rejected(
+        replace(retained_despite_gate, partition=SplitPartition.EXCLUDED, similarity_coverage=0.1),
+        "Nonqualifying maximum hit",
+    )
+
+
+def test_no_detection_is_distinct_from_a_measured_zero(monkeypatch) -> None:
+    def results(train, test, **kwargs):
+        return {
+            genome.genome_id: SimilarityHit(
+                genome.genome_id,
+                None if i == 0 else train[0].genome_id,
+                None if i == 0 else 0.0,
+                None,
+                "fixture-1",
+            )
+            for i, genome in enumerate(test)
+        }
+
+    monkeypatch.setattr(split_module, "best_train_matches", results)
+    plan = similarity_filtered_holdout(_balanced_genomes(), test_fraction=0.25)
+    unmeasured, measured = plan.test
+    assert unmeasured.reason == unmeasured.similarity_bin == "no_detectable_match"
+    assert measured.reason == "similarity_within_strict_identity_threshold"
+    assert measured.similarity_bin == "distant_detectable"
 
 
 def test_build_split_plan_dispatch_and_random_fragment_boundary() -> None:

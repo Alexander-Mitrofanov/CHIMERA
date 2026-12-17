@@ -131,7 +131,9 @@ circular origins are rotation invariant, while linear/circular declarations are
 distinct. A separate topology-agnostic exact raw/RC fingerprint makes
 cross-class equivalence fatal even when topology metadata differs. Same-class
 duplicates under the same topology semantics fail or are deterministically
-excluded and reported. These checks do not establish that a reference is
+excluded and reported. Audit any warnings about same-class matches across
+topology declarations. Those sources can be assigned independently.
+These checks do not establish that a reference is
 biologically uncontaminated or correctly labeled.
 
 The input channel (`--virus` or `--host`) defines the class; an optional
@@ -150,18 +152,21 @@ genome, fragments never cross contigs, and ambiguous candidates undergo bounded
 rejection. Linear intervals end within the source; declared circular intervals
 may wrap the origin and use an unwrapped end coordinate. Both orientations are
 sampled by default. Domain-separated BLAKE2b sub-seeds and stable ordering
-isolate decisions from input order.
+isolate decisions from input order. Each protocol uses the same underlying
+fragments from its active genomes. Keep evaluations separate, as pooling
+protocols can expose test observations during training.
 
 ### Random-fragment diagnostic
 
-Every genome contributes non-empty train and test fragments. Fragment IDs are
+Every genome and length combination contributes to train and test. Fragment IDs are
 disjoint; source overlap is deliberate. This protocol must not be presented as
 evidence for unseen-genome generalization.
 
 ### Genome holdout
 
 Whole user/content groups are assigned label-stratified before fragment
-generation. Source ID and exact canonical content do not cross partitions.
+generation. Source ID and topology-aware whole-genome digests are disjoint.
+Inspect shared fragment counts separately.
 
 ### Similarity-filtered holdout
 
@@ -169,7 +174,9 @@ A content-disjoint candidate proposal is compared with training. The complete
 proposal is retained as `candidate_test`; `test` is the primary strict set.
 Candidate similarity strata are `high_similarity`, `moderate_similarity`,
 `low_similarity`, `distant_detectable`, and `no_detectable_match`. Strict and
-candidate sets must be reported separately.
+candidate sets must be reported separately. The default built-in sketch
+cannot yield a detected estimate in `distant_detectable`. A nondetection
+can reflect limited sampling.
 
 The built-in canonical k-mer MinHash reports a Mash-style identity estimate,
 not alignment ANI. Circular-contig sketches include origin-spanning k-mers;
@@ -219,6 +226,9 @@ Dataset release evidence:
 - [ ] FASTA/truth coordinate reconstruction sampled or exhaustive
 - [ ] external similarity table coverage/completeness checked
 - [ ] excluded/missing records manually reviewed
+- [ ] shared fragment sequences and mixed topology warnings reviewed
+- [ ] train and test source counts by class reported separately from fragment counts
+- [ ] exact generating wheel or source snapshot archived for future validation
 - [ ] source label/taxonomy/date spot audit recorded
 
 Software tests verify implementation properties, not biological truth or

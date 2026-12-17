@@ -34,25 +34,47 @@ def test_canonical_hash_is_orientation_invariant(sequence):
 
 @settings(max_examples=40, deadline=None)
 @given(
-    sequence=st.text(alphabet="ACGT", min_size=40, max_size=300),
+    sequence=st.text(alphabet=IUPAC, min_size=40, max_size=300),
     fragment_length=st.integers(min_value=1, max_value=40),
     seed=st.integers(),
+    topology=st.sampled_from(["linear", "circular"]),
 )
 def test_generated_fragment_coordinates_reconstruct_the_forward_template(
-    sequence, fragment_length, seed
+    sequence, fragment_length, seed, topology
 ):
-    genome = Genome("G", Label.VIRUS, (Contig("G.1", sequence),))
+    genome = Genome("G", Label.VIRUS, (Contig("G.1", sequence, topology=topology),))
     fragments = generate_fragments(
         [genome],
         fragment_lengths=[fragment_length],
         fragments_per_genome=5,
         seed=seed,
+        max_ambiguous_fraction=1.0,
     )
     for fragment in fragments:
-        forward = sequence[fragment.start : fragment.end]
+        assert 0 <= fragment.start < len(sequence)
+        if topology == "linear":
+            assert fragment.end <= len(sequence)
+        forward = (sequence * 2)[fragment.start : fragment.end]
         expected = forward if fragment.strand == "+" else reverse_complement(forward)
         assert fragment.sequence == expected
         assert fragment.length == fragment_length
+
+
+@given(st.text(alphabet=IUPAC, min_size=1, max_size=100))
+def test_circular_canonicalization_matches_all_origin_and_strand_choices(sequence):
+    rotations = [
+        text[i:] + text[:i]
+        for text in (sequence, reverse_complement(sequence))
+        for i in range(len(text))
+    ]
+    from chimera.models import _minimal_rotation
+
+    assert min(_minimal_rotation(sequence), _minimal_rotation(reverse_complement(sequence))) == min(
+        rotations
+    )
+    assert canonical_sequence_hash(sequence, circular=True) == canonical_sequence_hash(
+        min(rotations), circular=True
+    )
 
 
 @settings(max_examples=30, deadline=None)

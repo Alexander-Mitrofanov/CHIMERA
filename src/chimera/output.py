@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -56,6 +57,8 @@ def ensure_output_directory(path: Path) -> None:
 def sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
     """Return a lowercase SHA-256 digest without loading a file into memory."""
 
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer")
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(chunk_size), b""):
@@ -99,7 +102,12 @@ def json_ready(value: object) -> object:
         return asdict(value)
     if isinstance(value, Mapping):
         return {str(key): json_ready(item) for key, item in sorted(value.items())}
-    if isinstance(value, (tuple, list, set, frozenset)):
+    if isinstance(value, (set, frozenset)):
+        return sorted(
+            (json_ready(item) for item in value),
+            key=lambda item: json.dumps(item, sort_keys=True, allow_nan=False),
+        )
+    if isinstance(value, (tuple, list)):
         return [json_ready(item) for item in value]
     raise TypeError(f"Cannot serialize provenance value of type {type(value).__name__}")
 
@@ -160,8 +168,7 @@ def write_tsv(
                 extrasaction="raise",
             )
             writer.writeheader()
-            for row in rows:
-                writer.writerow({column: row.get(column, "") for column in columns})
+            writer.writerows(rows)
             text.flush()
             text.detach()
     return path
@@ -492,14 +499,16 @@ def _validate_relative_checksum_path(
     location = str(path) if line_number is None else f"{path}:{line_number}"
     if not relative:
         raise IntegrityError(f"{location}: checksum path must not be empty")
-    if PurePosixPath(relative).is_absolute() or PureWindowsPath(relative).is_absolute():
+    if PurePosixPath(relative).is_absolute() or PureWindowsPath(relative).drive:
         raise IntegrityError(f"{location}: absolute checksum paths are forbidden")
     if relative == ".." or relative.startswith("../"):
         raise IntegrityError(f"{location}: path escapes bundle root")
     posix = PurePosixPath(relative)
     if (
         "\\" in relative
-        or any(character in relative for character in ("\x00", "\n", "\r"))
+        or "\x00" in relative
+        or relative.splitlines(keepends=False) != [relative]
+        or not posix.parts
         or ".." in posix.parts
         or posix.as_posix() != relative
     ):
@@ -514,28 +523,35 @@ def _bundle_file_inventory(
     *,
     checksum_relative: str,
 ) -> dict[str, Path]:
-    """Return the exact hashable inventory, rejecting every bundle symlink."""
+    """Return every regular file and reject links, special files and unreadable trees."""
 
     excluded = {checksum_relative, _VOLATILE_EXECUTION_RECORD}
+    inventory: dict[str, Path] = {}
+    pending = [root]
     try:
-        paths = sorted(root.rglob("*"), key=lambda item: item.as_posix())
+        # Path.rglob can suppress scan errors, making a partial inventory appear valid.
+        while pending:
+            for path in pending.pop().iterdir():
+                relative = path.relative_to(root).as_posix()
+                _validate_relative_checksum_path(relative, path=path, line_number=None)
+                mode = path.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    raise IntegrityError(f"Bundle contains a forbidden symbolic link: {relative!r}")
+                if stat.S_ISDIR(mode):
+                    pending.append(path)
+                elif not stat.S_ISREG(mode):
+                    raise IntegrityError(f"Bundle contains a non-regular file: {relative!r}")
+                elif relative not in excluded:
+                    inventory[relative] = path
     except OSError as error:
         raise IntegrityError(f"Cannot enumerate bundle {root}: {error}") from error
 
-    inventory: dict[str, Path] = {}
-    for path in paths:
-        relative = path.relative_to(root).as_posix()
-        _validate_relative_checksum_path(relative, path=path, line_number=None)
-        if path.is_symlink():
-            raise IntegrityError(f"Bundle contains a forbidden symbolic link: {relative!r}")
-        if path.is_file() and relative not in excluded:
-            inventory[relative] = path
     if not inventory:
         raise IntegrityError(
             "Checksum inventory is empty; a bundle must contain at least one "
             "regular file besides the checksum manifest and execution.json"
         )
-    return inventory
+    return dict(sorted(inventory.items()))
 
 
 def _validate_checksum_exclusions(exclude: Iterable[str], checksum_relative: str) -> None:
