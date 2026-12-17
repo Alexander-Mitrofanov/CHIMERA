@@ -8,11 +8,12 @@ abstract: >-
   CHIMERA generates deterministic synthetic DNA-fragment evaluation bundles
   for virus-versus-host classifiers, including random-fragment, genome-level,
   similarity-filtered, temporal, and taxonomic holdout protocols with auditable
-  truth, assignments, exclusions, provenance, and checksums.
+  truth, assignments, exclusions, provenance, and checksums. Users can
+  select host and viral references independently by taxonomic origin.
 authors:
   - name: CHIMERA contributors
-version: 1.0.0
-date-released: 2026-08-08
+version: 1.1.0
+date-released: 2026-12-17
 repository-code: "https://github.com/Alexander-Mitrofanov/CHIMERA"
 url: "https://github.com/Alexander-Mitrofanov/CHIMERA"
 license: MIT

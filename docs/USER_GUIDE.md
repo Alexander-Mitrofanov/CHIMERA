@@ -1,6 +1,6 @@
 # CHIMERA user guide
 
-This guide covers the command-line interface for CHIMERA 1.0.0. Run
+This guide covers the command-line interface for CHIMERA 1.1.0. Run
 `chimera COMMAND --help` for the installed version's authoritative flag list.
 
 ## Installation
@@ -30,6 +30,37 @@ The repository also provides a bounded `environment.yml` and a non-root
 container recipe. The environment file is not a fully resolved lockfile;
 archive an explicit environment lock/export or immutable container digest when
 exact dependency reproduction is required.
+
+## Origin panel
+
+Run [the six-group command](../README.md#reproduce-the-bacterial-and-phage-origin-panel)
+or use `chimera origin-panel` with no filters to select all bundled references.
+The installed wheel requires no additional downloads. Repeated values of a
+field are alternatives. Different fields must all match. To keep just two groups,
+run `chimera origin-panel --host-origin phylum=Bacillota --virus-origin family=Kyanoviridae --outdir two-groups`.
+Use a new directory each time. At least two genomes per class must remain.
+Use `generate` for custom inputs, lengths or split parameters.
+
+The [source inventory](../src/chimera/data/origin-panel/README.md) describes the
+reference versions, taxonomy releases, sampling windows and attribution. CHIMERA
+uses both strands, zero ambiguous bases, seed 201 and a 50% genome holdout.
+The seed was the first from 42 upward to place ten species per full-panel
+group in each partition. A filtered subset can have different proportions.
+
+The output includes the validated candidate `bundle/`, `audit.json`,
+`composition_qc.csv` and checksums. From 110 candidates per genome and
+length, the export retains the first 100 distinct sequences, treating reverse
+complements as equivalent. It orders draws and the final FASTAs by the
+SHA-256 of `export:42:` followed by the fragment ID. Shared reads from
+different genomes of the same class are retained.
+
+The pooled `reads/<length>.fasta` and `truth/<length>.csv` evaluate an
+already fixed classifier. Join predictions by `sequence_id`. The label is
+`cellular` or `viral`, and `origin` is the bacterial phylum or phage family.
+CSV coordinates are zero-based, end-exclusive on the original forward
+accession. The underlying CHIMERA bundle uses window-relative coordinates.
+For tuning, use the CSV's `partition` field to separate genomes **before**
+examining results. Hold back the test genomes at every length.
 
 ## Generate the complete protocol suite
 

@@ -16,7 +16,7 @@ not imply review or endorsement by that work's authors.
 - **Persistent identifier:** [dataset DOI/handle; do not insert the CHIMERA
   software URL or a methods-paper DOI]
 - **Bundle schema:** `urn:chimera:benchmark-bundle:1`
-- **CHIMERA version:** [for example `1.0.0`]
+- **CHIMERA version:** [for example `1.1.0`]
 - **Creators and affiliations:** [names/ORCIDs/roles]
 - **Maintainer:** [durable contact or repository]
 - **Release date:** [YYYY-MM-DD]
@@ -25,7 +25,7 @@ not imply review or endorsement by that work's authors.
   URLs/API commands, and persistent identifiers]
 - **Software citation:** See `CITATION.cff`; cite software separately.
 
-CHIMERA 1.0.0 has no asserted project DOI. Each published bundle should receive
+CHIMERA 1.1.0 has no asserted project DOI. Each published bundle should receive
 its own persistent identifier where possible.
 
 ## Motivation

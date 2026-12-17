@@ -58,9 +58,10 @@ def _positive_int(value: str) -> int:
     return result
 
 
-def _add_selection_arguments(parser: argparse.ArgumentParser) -> None:
+def _add_selection_arguments(parser: argparse.ArgumentParser, *, bundled: bool = False) -> None:
     selection = parser.add_argument_group("reference selection")
-    for label, example in (("host", "domain=Bacteria"), ("virus", "realm=Exampleviria")):
+    source = "Uses the included taxonomy." if bundled else "Requires --metadata."
+    for label, example in (("host", "phylum=Bacillota"), ("virus", "family=Kyanoviridae")):
         selection.add_argument(
             f"--{label}-origin",
             dest=f"{label}_origins",
@@ -70,7 +71,7 @@ def _add_selection_arguments(parser: argparse.ArgumentParser) -> None:
             help=(
                 f"Select {label} genomes by rank (e.g. {example}), clade name or source/"
                 "ancestor NCBI taxid. Repeat for alternatives within a field. "
-                "Different fields must all match. Requires --metadata."
+                f"Different fields must all match. {source}"
             ),
         )
     selection.add_argument(
@@ -325,6 +326,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_generation_arguments(generate, allow_split_selection=True)
 
+    panel = subparsers.add_parser(
+        "origin-panel",
+        help="Generate the bundled bacterial and phage read comparison by origin.",
+        description=(
+            "Sample 100 distinct reads of each length (150, 250 and 500 nt) per selected "
+            "source from the included reference windows. Both genome partitions are pooled "
+            "for evaluation of an already fixed classifier."
+        ),
+    )
+    panel.add_argument(
+        "--outdir",
+        type=_reference_path,
+        default=Path("origin-bias"),
+        metavar="DIR",
+        help="New directory for reads, truth and the benchmark bundle (default: origin-bias).",
+    )
+    _add_selection_arguments(panel, bundled=True)
+
     validate = subparsers.add_parser(
         "validate", help="Independently validate a generated benchmark bundle."
     )
@@ -509,6 +528,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command in {"suite", "generate"}:
             return _run_generate(args)
+        if args.command == "origin-panel":
+            from .config import MissingMetadataPolicy
+            from .panel import generate_origin_panel
+
+            count = generate_origin_panel(
+                args.outdir,
+                host_origins=tuple(getattr(args, "host_origins", ())),
+                virus_origins=tuple(getattr(args, "virus_origins", ())),
+                missing_metadata=MissingMetadataPolicy(getattr(args, "missing_metadata", "error")),
+            )
+            print(json.dumps({"output_dir": str(args.outdir.absolute()), "reads": count}))
+            return 0
         if args.command == "validate":
             return _run_validate(args)
         if args.command == "inspect":

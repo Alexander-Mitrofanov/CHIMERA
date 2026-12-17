@@ -6,8 +6,13 @@ All notable user-visible changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-17
+
 ### Host and viral taxonomic origin
 
+- Reproduce a 36,000-read, six-group bacterial and phage comparison with
+  `chimera origin-panel`. The release includes the versioned public reference
+  windows. Each length has a label-free FASTA and a matching truth CSV.
 - Select whole genomes with `--host-origin` and `--virus-origin` or TOML
   `host_origins` and `virus_origins`. Preview the selection with `inspect`.
   Viral taxonomic holdout runs on the selected viral pool.
@@ -158,5 +163,6 @@ purpose-first end-user documentation.
   correctness of user-supplied labels, dates, taxonomy, or model pretraining
   provenance.
 
-[Unreleased]: https://github.com/Alexander-Mitrofanov/CHIMERA/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Alexander-Mitrofanov/CHIMERA/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Alexander-Mitrofanov/CHIMERA/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Alexander-Mitrofanov/CHIMERA/tree/v1.0.0

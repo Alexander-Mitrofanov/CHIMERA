@@ -38,7 +38,7 @@ CHIMERA supports Python 3.11–3.14. Install the current version from this
 repository in an isolated environment:
 
 ```console
-git clone https://github.com/Alexander-Mitrofanov/CHIMERA.git
+git clone --branch v1.1.0 https://github.com/Alexander-Mitrofanov/CHIMERA.git
 cd CHIMERA
 python -m venv .venv
 . .venv/bin/activate
@@ -47,7 +47,27 @@ python -m pip install .
 chimera --version
 ```
 
-## Try the bundled example
+## Reproduce the bacterial and phage origin panel
+
+The wheel includes [reference windows and source metadata](src/chimera/data/origin-panel/README.md)
+from 120 distinct species. This command produces 36,000 reads, with 20
+species per bacterial phylum or phage family and 100 reads per species at
+each of 150, 250 and 500 nt.
+
+```bash
+chimera origin-panel \
+  --host-origin phylum=Actinomycetota --host-origin phylum=Bacillota \
+  --host-origin phylum=Pseudomonadota --virus-origin family=Casidaviridae \
+  --virus-origin family=Kyanoviridae --virus-origin family=Stanwilliamsviridae \
+  --outdir origin-bias
+```
+
+Use `origin-bias/reads/250.fasta` as classifier input and
+`origin-bias/truth/250.csv` for scoring. The FASTA files pool both genome
+partitions for a **fixed classifier**. If tuning, keep the `test` source
+genomes separate at every length. See the [panel protocol](docs/USER_GUIDE.md#origin-panel).
+
+## Try the synthetic example
 
 The repository includes a small, entirely synthetic dataset that requires no
 network access:
