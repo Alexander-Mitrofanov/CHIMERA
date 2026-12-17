@@ -31,6 +31,11 @@
     "reason": {"type": "string", "minLength": 1},
     "duplicate_of": {"$ref": "#/$defs/optionalStableId"},
     "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_taxonomy": {
+      "type": "string",
+      "description": "Root table only. JSON taxonomy of a filtered genome, empty for an ordinary duplicate."
+    },
+    "source_input_ids": {"type": "string", "description": "Root table only. JSON array of source FASTA content IDs."},
     "source_accession_version": {"$ref": "#/$defs/optionalStableId"},
     "release_date": {"$ref": "#/$defs/optionalDate"},
     "nearest_train_genome_id": {"$ref": "#/$defs/optionalStableId"},
@@ -43,6 +48,25 @@
     "strict_gate_method": {"type": "string"}
   },
   "allOf": [
+    {
+      "if": {"properties": {"split": {"const": "reference_preflight"}}},
+      "then": {"required": ["source_input_ids", "source_taxonomy"]},
+      "else": {"not": {"anyOf": [{"required": ["source_input_ids"]}, {"required": ["source_taxonomy"]}]}}
+    },
+    {
+      "if": {"properties": {"reason": {"enum": ["host_origin_mismatch", "missing_host_origin", "virus_origin_mismatch", "missing_virus_origin"]}}},
+      "then": {
+        "if": {"properties": {"reason": {"enum": ["host_origin_mismatch", "missing_host_origin"]}}},
+        "then": {"properties": {"label": {"const": "host"}}},
+        "else": {"properties": {"label": {"const": "virus"}}},
+        "properties": {
+          "split": {"const": "reference_preflight"},
+          "duplicate_of": {"const": ""},
+          "source_taxonomy": {"minLength": 2}
+        }
+      },
+      "else": {"properties": {"source_taxonomy": {"const": ""}}}
+    },
     {
       "if": {
         "properties": {"strict_gate_similarity": {"minLength": 1}},

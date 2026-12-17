@@ -13,16 +13,54 @@
     "release_date": {"$ref": "#/$defs/optionalDate"},
     "topology": {"enum": ["linear", "circular", ""]},
     "realm": {"type": "string"},
+    "domain": {"type": "string", "description": "Cellular domain of the source organism."},
+    "superkingdom": {
+      "type": "string",
+      "description": "Legacy alias of domain for Bacteria, Archaea and Eukaryota."
+    },
     "kingdom": {"type": "string"},
     "phylum": {"type": "string"},
     "class": {"type": "string"},
     "order": {"type": "string"},
     "family": {"type": "string"},
     "genus": {"type": "string"},
-    "species": {"type": "string"}
+    "species": {"type": "string"},
+    "clade": {"$ref": "#/$defs/optionalClades"},
+    "tax_clade": {"$ref": "#/$defs/optionalClades"},
+    "taxid": {"$ref": "#/$defs/optionalTaxId"},
+    "tax_taxid": {"$ref": "#/$defs/optionalTaxId"},
+    "lineage_taxids": {"$ref": "#/$defs/optionalLineage"},
+    "tax_lineage_taxids": {"$ref": "#/$defs/optionalLineage"}
   },
   "additionalProperties": {"type": "string"},
+  "if": {
+    "anyOf": [
+      {"required": ["lineage_taxids"], "properties": {"lineage_taxids": {"minLength": 1}}},
+      {"required": ["tax_lineage_taxids"], "properties": {"tax_lineage_taxids": {"minLength": 1}}}
+    ]
+  },
+  "then": {
+    "anyOf": [
+      {"required": ["taxid"], "properties": {"taxid": {"minLength": 1}}},
+      {"required": ["tax_taxid"], "properties": {"tax_taxid": {"minLength": 1}}}
+    ]
+  },
   "$defs": {
+    "optionalClades": {
+      "description": "Semicolon-separated unique named clades in the source lineage.",
+      "type": "string",
+      "not": {"pattern": "(?:^|;)\\s*;|;\\s*$|^\\s+$|[\\r\\n\\u0000]"}
+    },
+    "optionalTaxId": {
+      "description": "NCBI TaxID of the source organism.",
+      "type": "string",
+      "pattern": "^(?:|[1-9][0-9]*)$"
+    },
+    "optionalLineage": {
+      "description": "Semicolon-separated ancestor NCBI TaxIDs. The source taxid may be included at the leaf end.",
+      "type": "string",
+      "pattern": "^(?:|[1-9][0-9]*(?:[ \\t]*;[ \\t]*[1-9][0-9]*)*)$"
+    },
     "stableId": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._:+-]{0,254}$"

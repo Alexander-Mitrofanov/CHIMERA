@@ -659,6 +659,102 @@ def test_root_exclusion_count_is_authenticated(bundle: Path) -> None:
         validate_bundle(bundle)
 
 
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("label", "host input IDs disagree"),
+        ("omitted_file", "no retained sequence or preflight exclusion"),
+        ("unsorted", "source_input_ids"),
+        ("duplicate", "source_input_ids"),
+    ],
+)
+def test_filtered_genome_keeps_all_input_receipts(
+    tmp_path: Path, change: str, message: str
+) -> None:
+    virus = tmp_path / "viruses.fna"
+    host = tmp_path / "hosts.fna"
+    virus.write_text(f">v1\n{_dna(1)}\n>v2\n{_dna(2)}\n", encoding="utf-8")
+    host.write_text(f">h1\n{_dna(3)}\n>h2\n{_dna(4)}\n", encoding="utf-8")
+    # One excluded genome spans two files, both entirely absent from sequences.tsv.
+    first, second = tmp_path / "first.fna", tmp_path / "second.fna"
+    first.write_text(">a\nACCT\n>b\nATTT\n", encoding="utf-8")
+    second.write_text(">c\nGGTC\n", encoding="utf-8")
+    metadata = tmp_path / "metadata.tsv"
+    metadata.write_text(
+        "sequence_id\tgenome_id\tdomain\nv1\tv1\t\nv2\tv2\t\n"
+        "h1\th1\tBacteria\nh2\th2\tBacteria\n"
+        "a\tother\tArchaea\nb\tother\tArchaea\nc\tother\tArchaea\n",
+        encoding="utf-8",
+    )
+    config = BenchmarkConfig(
+        virus_paths=(virus,),
+        host_paths=(host, first, second),
+        metadata_path=metadata,
+        output_dir=tmp_path / "bundle",
+        host_origins=("domain=Bacteria",),
+        splits=(SplitKind.GENOME,),
+        fragment_lengths=(31,),
+        fragments_per_genome=2,
+    )
+    root = generate_benchmark(config).output_dir
+    expected = sorted(
+        f"sha256:{hashlib.sha256(p.read_bytes()).hexdigest()}" for p in (first, second)
+    )
+    rows, columns = _read_tsv(root / "excluded.tsv")
+    assert len(rows) == 1
+    assert json.loads(rows[0]["source_input_ids"]) == expected
+
+    if change == "label":
+
+        def reassign(document: dict[str, Any]) -> None:
+            document["host_paths"].remove(expected[0])
+            document["virus_paths"] = sorted([*document["virus_paths"], expected[0]])
+
+        _rewrite_json(root / "resolved-config.json", reassign)
+    else:
+        altered = {
+            "omitted_file": expected[1:],
+            "unsorted": expected[::-1],
+            "duplicate": [expected[0], expected[0]],
+        }
+        rows[0]["source_input_ids"] = json.dumps(altered[change], separators=(",", ":"))
+        write_tsv(root / "excluded.tsv", rows, columns)
+    _refresh_checksums(root)
+    with pytest.raises(IntegrityError, match=message):
+        validate_bundle(root)
+
+
+def test_duplicate_exclusion_without_metadata_requires_its_own_input_receipt(
+    tmp_path: Path,
+) -> None:
+    paths = {}
+    for name, seed in (("v1", 1), ("v2", 2), ("v3", 1), ("h1", 3), ("h2", 4)):
+        paths[name] = tmp_path / f"{name}.fna"
+        paths[name].write_text(f">{name}\n{_dna(seed)}\n", encoding="utf-8")
+    config = BenchmarkConfig(
+        virus_paths=(paths["v1"], paths["v2"], paths["v3"]),
+        host_paths=(paths["h1"], paths["h2"]),
+        output_dir=tmp_path / "bundle",
+        duplicate_policy=DuplicatePolicy.DROP,
+        splits=(SplitKind.GENOME,),
+        fragment_lengths=(31,),
+        fragments_per_genome=2,
+    )
+    root = generate_benchmark(config).output_dir
+    rows, columns = _read_tsv(root / "excluded.tsv")
+    assert rows[0]["duplicate_of"] == "v1"
+    assert json.loads(rows[0]["source_input_ids"]) == [
+        "sha256:" + hashlib.sha256(paths["v3"].read_bytes()).hexdigest()
+    ]
+    rows[0]["source_input_ids"] = json.dumps(
+        ["sha256:" + hashlib.sha256(paths["v1"].read_bytes()).hexdigest()]
+    )
+    write_tsv(root / "excluded.tsv", rows, columns)
+    _refresh_checksums(root)
+    with pytest.raises(IntegrityError, match="no retained sequence or preflight exclusion"):
+        validate_bundle(root)
+
+
 @pytest.fixture
 def grouped_bundle(tmp_path: Path) -> Path:
     virus = tmp_path / "viruses.fna"
@@ -746,6 +842,7 @@ def test_root_exclusion_fields_are_authenticated(bundle: Path) -> None:
             "reason": "forged_exclusion_reason",
             "duplicate_of": representative["genome_id"],
             "source_sha256": representative["sha256"],
+            "source_input_ids": representative["source_input_ids"],
         }
     )
     rows.append(forged)

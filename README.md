@@ -78,23 +78,41 @@ checks for exact cross-class content conflicts before generating fragments.
 ### 2. Provide sequence metadata
 
 A UTF-8 tab-separated metadata file is strongly recommended and is required
-for multi-record FASTA inputs, temporal holdout, and taxonomic holdout. The
+for multi-record FASTA inputs, origin filters, temporal holdout, and taxonomic holdout. The
 `sequence_id` column must match the FASTA record identifier. Use `genome_id` to
 group contigs or genome segments that must never be split independently.
 
-Typical columns are:
+#### Specify host and viral origins
+
+Put each source genome's **own taxonomy** in the file passed to `--metadata`.
+Use one row per FASTA identifier. Fill `domain` for cellular hosts and
+`realm` for viruses. Leave unknown or inapplicable cells empty. For a
+segmented genome, give all segments the same `genome_id` and consistent
+taxonomy. A virus's isolation host can go in a separate optional column
+such as `isolation_host_taxid`. It has no effect on either filter.
+
+This tab-separated example uses the fictional references in
+[`examples/tiny/metadata.tsv`](examples/tiny/metadata.tsv).
 
 ```text
-sequence_id	genome_id	accession_version	release_date	family	genus	topology
-virus_contig_1	virus_genome_1	V_000001.1	2019-04-01	Exampleviridae	Examplevirus	linear
-host_contig_1	host_genome_1	H_000001.1	2018-07-10			linear
+sequence_id	genome_id	label	domain	realm	phylum	family	clade	release_date
+h_old	h_old	host	Bacteria		Alphaexampleota		Example group;Alpha branch	2017-03-02
+h_new	h_new	host	Bacteria		Betaexampleota		Example group;Beta branch	2023-09-14
+v_alpha	v_alpha	virus		Exampleviria		Alphaexampleviridae	Example viruses;Alpha lineage	2018-05-11
+v_beta	v_beta	virus		Exampleviria		Betaexampleviridae	Example viruses;Beta lineage	2022-07-19
 ```
 
+- Both labels support `kingdom`, `phylum`, `class`, `order`, `family`, `genus`
+  and `species`. Put multiple named clades in `clade`, separated by semicolons.
+- For NCBI selection, put the source's numeric ID in `taxid` and its complete
+  list of ancestor IDs in `lineage_taxids`, separated by semicolons in
+  root-to-parent order. A `taxid` filter matches the source or any listed
+  ancestor. See [preparing NCBI metadata](docs/USER_GUIDE.md#prepare-metadata-from-an-ncbi-snapshot).
 - `release_date` is the accession's first public release date in ISO
   `YYYY-MM-DD` form; it is not a collection date.
 - Taxonomy values are supplied by the user. CHIMERA compares them
-  case-insensitively but does not resolve names, lineages, synonyms, or taxon
-  identifiers.
+  case-insensitively and uses only the supplied lineage. It makes no
+  network requests or inferences from FASTA headers.
 - `topology` is `linear` or `circular` and controls eligible fragment
   coordinates and content hashing.
 - `label` may be included, but it must agree with the `--virus` or `--host`
@@ -118,6 +136,48 @@ chimera inspect \
 Add `--json` for a machine-readable inventory. Inspection reports normalized
 genome IDs, labels, lengths, contig counts, effective release dates, and
 canonical content hashes without generating fragments.
+
+#### Select references by origin
+
+Use `--host-origin FIELD=VALUE` and `--virus-origin FIELD=VALUE` independently
+on `inspect`, `generate` or `suite`. Omit either flag to keep all eligible
+genomes on that side. This preview selects `h_old` and `v_alpha` and shows
+why the other two genomes were excluded.
+
+```console
+chimera inspect --host examples/tiny/hosts.fna --virus examples/tiny/viruses.fna \
+  --metadata examples/tiny/metadata.tsv --host-origin phylum=Alphaexampleota \
+  --virus-origin "clade=Alpha lineage" --json
+```
+
+Generation needs at least two independent genomes per label. To run all
+five protocols on the example, select the shared host domain and viral realm.
+
+```console
+chimera suite --config examples/tiny/chimera.toml \
+  --host-origin domain=Bacteria --virus-origin realm=Exampleviria \
+  --outdir benchmark-output
+chimera validate benchmark-output
+```
+
+You can also put filters under `[benchmark]` in TOML. Here each host must
+belong to Bacteria and either listed phylum. Each virus must match both
+the realm and the named clade.
+
+```toml
+host_origins = ["domain=Bacteria", "phylum=Alphaexampleota", "phylum=Betaexampleota"]
+virus_origins = ["realm=Exampleviria", "clade=Example viruses"]
+```
+
+Names match exactly ignoring case. Repeat a field for alternatives. Different
+fields must all match. Missing evidence stops the run by default. Use
+`--missing-metadata exclude` to record and skip unresolved genomes.
+
+**Selection happens before splitting.** The viral taxonomic holdout then
+divides the selected viruses. If you select one viral family, choose a
+holdout rank with at least two represented taxa, such as `--holdout-rank genus`,
+and update any explicit holdout names. Alternatively, use
+`chimera generate --split genome` to skip taxonomic holdout.
 
 ### 4. Generate the complete benchmark suite
 

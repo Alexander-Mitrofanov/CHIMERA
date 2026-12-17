@@ -575,6 +575,10 @@ def test_auto_taxon_selection_is_semantically_seeded() -> None:
     [
         ({"taxonomy_rank": ""}, "taxonomy_rank"),
         ({"taxonomy_rank": "viral family"}, "taxonomy_rank"),
+        ({"taxonomy_rank": "Clade"}, "viral holdout rank"),
+        ({"taxonomy_rank": "domain"}, "viral holdout rank"),
+        ({"taxonomy_rank": "taxid"}, "viral holdout rank"),
+        ({"taxonomy_rank": "lineage_taxids"}, "viral holdout rank"),
         ({"auto_holdout_count": 0}, "auto_holdout_count"),
         ({"auto_holdout_count": 1.5}, "auto_holdout_count"),
         ({"holdout_taxa": (None,)}, "taxon names"),

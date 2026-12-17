@@ -80,6 +80,24 @@ versioned accession identifiers because GenBank increments the version when a
 sequence changes
 ([NCBI sequence identifiers](https://www.ncbi.nlm.nih.gov/genbank/sequenceids/)).
 
+## Host and viral taxonomic origin
+
+The optional [origin filters](USER_GUIDE.md#host-and-viral-taxonomic-origin)
+define the host and viral reference pools shared by all protocols. CHIMERA
+checks the complete input for label and content conflicts and compares
+duplicate taxonomy before selecting an intact group. A group must match
+every requested field, with alternatives allowed within each field. Named
+clades use exact membership in the declared list. A TaxID selector covers
+the node itself and descendants whose supplied lineage contains that ID.
+No live database or sequence classifier participates in this decision.
+
+Selection changes the population on both sides of a split. The same selected
+clade can occur in training and test. The taxonomic holdout separately
+withholds viral taxa at the requested rank within the selected population.
+Report the source taxonomy release, filters, retained
+genome counts and exclusions for missing evidence. These choices affect
+the taxonomic diversity and class proportions the benchmark represents.
+
 ## Fragment sampling
 
 For each source genome and requested length (L), eligible coordinates are all

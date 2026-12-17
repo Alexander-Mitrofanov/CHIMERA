@@ -134,7 +134,9 @@ paths are replaced by sorted `sha256:<digest>` content IDs, `output_dir` is the
 stable logical value `bundle`, split names are canonicalized, fragment lengths
 are sorted, dates are serialized, and all defaults are materialized. The
 operational `overwrite` flag is omitted because it does not define dataset
-semantics.
+semantics. The `host_origins` and `virus_origins` arrays hold sorted, case-folded,
+unique `field=value` selectors. An empty array keeps all eligible genomes
+for its label.
 
 ### `schemas/`
 
@@ -166,7 +168,7 @@ One row per retained source genome. Print the current header with
 | `length_nt` | Sum of contig lengths. |
 | `sha256` | `CHIMERA-GENOME-SHA256-v2` topology-aware whole-genome digest, invariant to contig order and strand orientation. |
 | `source_input_ids` | Canonical compact JSON array of `sha256:<digest>` identifiers for the input FASTA files contributing member sequences. |
-| `taxonomy` | Canonical compact JSON object of group-level `rank: value` pairs. |
+| `taxonomy` | Compact JSON of group-level rank names and optional `clade`, `taxid` and `lineage_taxids` strings. |
 | `metadata_extra` | Canonical compact JSON object; a source field appears here only when present with the same value on every grouped sequence. |
 
 ### `sequences.tsv` and `source-sequences.fasta.gz`
@@ -193,10 +195,23 @@ contains the provenance required to authenticate fragment truth.
 
 ### Root `excluded.tsv`
 
-References removed during catalog preflight, currently same-class exact/content
-duplicates accepted under `duplicate_policy = "drop"`. It uses the common
-exclusion schema below with `split = reference_preflight` and fills
-`duplicate_of`.
+This table uses the common exclusion columns with `split = reference_preflight`.
+The root table adds `source_taxonomy` and `source_input_ids`. Each genome
+removed at preflight appears once. Its `source_input_ids` field contains a
+sorted JSON array of content IDs for all contributing FASTA files, including
+files whose entire contents were excluded.
+
+| Reason | Meaning | Evidence |
+|---|---|---|
+| `same_class_content_duplicate` | The content group has a retained representative under `duplicate_policy = "drop"`. | `duplicate_of` identifies that genome. The taxonomy column is empty. |
+| `host_origin_mismatch`, `virus_origin_mismatch` | At least one requested field has a known nonmatch. | `source_taxonomy` holds the genome's taxonomy as compact JSON. |
+| `missing_host_origin`, `missing_virus_origin` | Insufficient lineage evidence with `missing_metadata = "exclude"`. | The same taxonomy column contains available evidence, possibly `{}`. |
+
+When an entire duplicate group fails origin selection, each member receives its
+own origin exclusion with an empty `duplicate_of`. No excluded genome appears
+in the retained sequence inventory. Input receipts still cover every input
+file. Validation checks the FASTA receipts against each label's input list
+and replays the origin rules against the retained and filtered taxonomy records.
 
 ### `REPORT.md`
 
@@ -392,10 +407,10 @@ chimera schema metadata
 Its columns are:
 
 ```text
-sequence_id genome_id label accession_version release_date topology realm kingdom phylum class order family genus species
+sequence_id genome_id label accession_version release_date topology realm domain kingdom phylum class order family genus species clade taxid lineage_taxids
 ```
 
-Only `sequence_id` is structurally required, but temporal and taxonomic holdout
+Only `sequence_id` is structurally required, but origin selection, temporal and taxonomic holdout
 require their applicable values unless `missing_metadata = "exclude"`. See the
 [user guide](USER_GUIDE.md#metadata) for aliases, grouping, and strict join
 behavior.
@@ -410,6 +425,6 @@ internals, or prose in `REPORT.md`.
 Resolve content IDs through a separately archived receipt/catalog when original
 filenames matter. Archive the generating implementation along with its version
 and schema. Validation checks its exact software content digest. Large JSON
-fields in `references.tsv` and `sequences.tsv` can exceed Python's default
+fields in `references.tsv`, `sequences.tsv` and `excluded.tsv` can exceed Python's default
 CSV field size. CHIMERA temporarily raises the parser limit for these tables
 to accommodate up to 16,777,216 characters per field.

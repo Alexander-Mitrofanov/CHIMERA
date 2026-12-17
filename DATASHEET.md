@@ -76,6 +76,8 @@ profile.
 Dataset-specific composition:
 
 - Retained sources: [N viruses; N hosts; taxonomic and length distributions]
+- Record `host_origins` and `virus_origins` from `resolved-config.json` and
+  counts of nonmatching and missing taxonomy for each label.
 - Preflight exclusions: [count/reasons]
 - Fragment lengths/count per source: [values]
 - Random-fragment train/test records and sources: [counts]
@@ -139,6 +141,11 @@ biologically uncontaminated or correctly labeled.
 The input channel (`--virus` or `--host`) defines the class; an optional
 metadata label is a consistency assertion. Label quality is therefore inherited
 from the creator's source selection and upstream databases.
+
+If origin selection was used, describe how source organisms were
+identified, how complete their ancestor lists were and which taxonomy snapshot
+was used. The selection applies to both partitions of every protocol. It does
+not establish a virus–host association or hold out bacterial clades.
 
 Dataset-specific preprocessing beyond CHIMERA: [adapter/contamination
 filtering, sequence selection, deduplication before CHIMERA, taxonomy mapping,

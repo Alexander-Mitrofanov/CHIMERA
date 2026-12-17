@@ -24,7 +24,7 @@ from threading import RLock
 from typing import Any, NoReturn, TextIO, cast
 
 from . import __version__
-from .config import BenchmarkConfig, DuplicatePolicy, SplitKind
+from .config import BenchmarkConfig, DuplicatePolicy, MissingMetadataPolicy, SplitKind
 from .errors import ChimeraError, IntegrityError
 from .fasta import FastaFormatError, read_fasta
 from .fragments import derive_seed, generate_fragments, split_fragments_random
@@ -40,6 +40,7 @@ from .models import (
     deterministic_topology_agnostic_genome_hash,
     reverse_complement,
 )
+from .origin import origin_reason
 from .output import (
     REFERENCE_COLUMNS,
     SEQUENCE_COLUMNS,
@@ -58,6 +59,7 @@ from .schema_resources import (
 )
 from .similarity import format_similarity_value
 from .splits import SplitAssignment, SplitPartition, SplitPlan, build_split_plan
+from .taxonomy import check_source_label, validate_taxonomy
 
 _BUNDLE_SCHEMA = "urn:chimera:benchmark-bundle:1"
 _SPLIT_SCHEMA = "urn:chimera:split-manifest:1"
@@ -310,7 +312,7 @@ _INVENTORY_FIELD_LIMIT = 16 * 1024 * 1024
 def _inventory_field_limit(path: Path) -> Iterator[None]:
     """Allow grouped ID arrays larger than the default 128 KiB CSV field."""
 
-    if path.name not in {"references.tsv", "sequences.tsv"}:
+    if path.name not in {"references.tsv", "sequences.tsv", "excluded.tsv"}:
         yield
         return
     # csv only exposes a process-wide setting. Serialize inventory readers
@@ -602,6 +604,8 @@ def _read_source_sequences(
             line_number=line_number,
             field="taxonomy",
         )
+        validate_taxonomy(taxonomy)
+        check_source_label(Label(reference.label), taxonomy, metadata_extra)
         source = _SourceSequence(
             sequence_id=sequence_id,
             genome_id=genome_id,
@@ -681,6 +685,7 @@ def _read_source_sequences(
         expected_taxonomy = {rank: min(values) for rank, values in taxonomy_by_rank.items()}
         if dict(reference.taxonomy) != expected_taxonomy:
             _fail(f"Genome taxonomy for {genome_id!r} disagrees with per-sequence inventory")
+        validate_taxonomy(expected_taxonomy)
     return sources
 
 
@@ -1721,6 +1726,10 @@ def _read_resolved_config(root: Path, manifest: Mapping[str, Any]) -> BenchmarkC
         config = BenchmarkConfig.from_mapping(values, base_dir=root)
     except (ChimeraError, TypeError, ValueError) as error:
         raise IntegrityError(f"{path}: invalid resolved configuration: {error}") from error
+    for label in Label:
+        key = f"{label.value}_origins"
+        if values.get(key, []) != list(config.origins_for(label)):
+            _fail(f"{path}: {key} must contain sorted, unique, case-folded selectors")
     split_manifests = manifest.get("splits")
     if not isinstance(split_manifests, Mapping):
         _fail(f"{root / 'manifest.json'}: splits must be an object")
@@ -1834,10 +1843,11 @@ def _validate_root_exclusions(
     manifest: Mapping[str, Any],
     references: Mapping[str, _Reference],
     sources: Mapping[str, _SourceSequence],
-    duplicate_policy: DuplicatePolicy,
-) -> None:
+    config: BenchmarkConfig,
+) -> dict[Label, set[str]]:
     path = root / "excluded.tsv"
-    rows = _read_tsv(path, _EXCLUSION_COLUMNS)
+    columns = (*_EXCLUSION_COLUMNS, "source_taxonomy", "source_input_ids")
+    rows = _read_tsv(path, columns)
     for row in rows:
         _validate_logical_row(row, SchemaName.EXCLUSION_ROW)
     reference_manifest = manifest.get("references")
@@ -1847,6 +1857,9 @@ def _validate_root_exclusions(
         _fail("manifest references.preflight_exclusions disagrees with excluded.tsv")
     seen: set[str] = set()
     duplicates: dict[str, list[dict[str, str]]] = {}
+    retained_digests = {item.digest for item in references.values()}
+    filtered_digests: dict[str, tuple[Label, dict[str, str]]] = {}
+    excluded_inputs: dict[Label, set[str]] = {label: set() for label in Label}
     similarity_fields = {
         "nearest_train_genome_id",
         "max_train_similarity",
@@ -1866,6 +1879,52 @@ def _validate_root_exclusions(
             label = Label(row["label"])
         except ValueError as error:
             raise IntegrityError(f"{path}:{line_number}: invalid exclusion label") from error
+        input_ids = _parse_json_string_list(
+            row["source_input_ids"], path=path, line_number=line_number, field="source_input_ids"
+        )
+        if input_ids != tuple(sorted(input_ids)) or any(
+            re.fullmatch(r"sha256:[0-9a-f]{64}", item) is None for item in input_ids
+        ):
+            _fail(f"{path}:{line_number}: source_input_ids must be sorted content IDs")
+        if config.metadata_path is None and len(input_ids) != 1:
+            _fail(f"{path}:{line_number}: multiple source files require metadata")
+        excluded_inputs[label].update(input_ids)
+        if any(row[field] for field in similarity_fields):
+            _fail(f"{path}:{line_number}: preflight exclusion carries split similarity evidence")
+        if row["release_date"]:
+            _parse_date(
+                row["release_date"], path=path, line_number=line_number, field="release_date"
+            )
+        if row["reason"] in {f"{label.value}_origin_mismatch", f"missing_{label.value}_origin"}:
+            taxonomy = _parse_json_string_map(
+                row["source_taxonomy"], path=path, line_number=line_number, field="source_taxonomy"
+            )
+            try:
+                validate_taxonomy(taxonomy)
+                check_source_label(label, taxonomy)
+            except ValueError as error:
+                raise IntegrityError(
+                    f"{path}:{line_number}: invalid source taxonomy: {error}"
+                ) from error
+            expected = origin_reason(taxonomy, config.origins_for(label), label)
+            if expected != row["reason"] or (
+                expected == f"missing_{label.value}_origin"
+                and config.missing_metadata is not MissingMetadataPolicy.EXCLUDE
+            ):
+                _fail(
+                    f"{path}:{line_number}: {label.value} origin exclusion disagrees with selection"
+                )
+            digest = row["source_sha256"]
+            if digest in retained_digests:
+                _fail(f"{path}:{line_number}: filtered {label.value} duplicates a retained genome")
+            normalized = {key: value.casefold() for key, value in taxonomy.items()}
+            if digest in filtered_digests and (
+                config.duplicate_policy is not DuplicatePolicy.DROP
+                or filtered_digests[digest] != (label, normalized)
+            ):
+                _fail(f"{path}:{line_number}: invalid duplicate filtered {label.value}")
+            filtered_digests[digest] = (label, normalized)
+            continue
         duplicate_of = references.get(row["duplicate_of"])
         if (
             row["split"] != "reference_preflight"
@@ -1876,17 +1935,17 @@ def _validate_root_exclusions(
             _fail(f"{path}:{line_number}: invalid preflight duplicate exclusion provenance")
         if row["source_sha256"] != duplicate_of.digest:
             _fail(f"{path}:{line_number}: duplicate digest disagrees with retained representative")
-        if any(row[field] for field in similarity_fields):
-            _fail(f"{path}:{line_number}: preflight exclusion carries split similarity evidence")
-        if row["release_date"]:
-            _parse_date(
-                row["release_date"], path=path, line_number=line_number, field="release_date"
-            )
         duplicates.setdefault(duplicate_of.genome_id, []).append(row)
-    if duplicates and duplicate_policy is not DuplicatePolicy.DROP:
+    if duplicates and config.duplicate_policy is not DuplicatePolicy.DROP:
         _fail(f"{path}: preflight exclusions require duplicate_policy='drop'")
     for reference in references.values():
+        label = Label(reference.label)
+        if origin_reason(reference.taxonomy, config.origins_for(label), label):
+            _fail(
+                f"Retained {label.value} {reference.genome_id!r} does not match the {label.value} origin selection"
+            )
         _validate_group_extras(reference, sources, duplicates.get(reference.genome_id, []))
+    return excluded_inputs
 
 
 def _validate_manifest_provenance(root: Path, manifest: Mapping[str, Any]) -> None:
@@ -1948,6 +2007,7 @@ def _validate_input_inventory_links(
     manifest: Mapping[str, Any],
     config: BenchmarkConfig,
     sources: Mapping[str, _SourceSequence],
+    excluded_inputs: Mapping[Label, set[str]] | None = None,
 ) -> None:
     references = manifest["references"]
     assert isinstance(references, Mapping)
@@ -1963,12 +2023,19 @@ def _validate_input_inventory_links(
     host_sources = {
         source.source_input_id for source in sources.values() if source.label == Label.HOST.value
     }
+    if excluded_inputs is not None:
+        virus_sources.update(excluded_inputs[Label.VIRUS])
+        host_sources.update(excluded_inputs[Label.HOST])
     configured_virus = {path.name for path in config.virus_paths}
     configured_host = {path.name for path in config.host_paths}
     if not virus_sources <= configured_virus:
-        _fail(f"{root / 'resolved-config.json'}: viral input IDs disagree with sequences.tsv")
+        _fail(
+            f"{root / 'resolved-config.json'}: viral input IDs disagree with sequences.tsv or excluded.tsv"
+        )
     if not host_sources <= configured_host:
-        _fail(f"{root / 'resolved-config.json'}: host input IDs disagree with sequences.tsv")
+        _fail(
+            f"{root / 'resolved-config.json'}: host input IDs disagree with sequences.tsv or excluded.tsv"
+        )
     if configured_virus & configured_host:
         _fail(f"{root / 'resolved-config.json'}: an input is assigned to both biological labels")
     if by_role.get("reference_fasta", set()) != configured_virus | configured_host:
@@ -1981,12 +2048,11 @@ def _validate_input_inventory_links(
     )
     if by_role.get("external_similarity_table", set()) != expected_similarity:
         _fail(f"{root / 'manifest.json'}: similarity input provenance disagrees with config")
-    if not references.get("preflight_exclusions") and (
-        virus_sources != configured_virus or host_sources != configured_host
-    ):
+    if virus_sources != configured_virus or host_sources != configured_host:
         _fail("Reference FASTA receipt has no retained sequence or preflight exclusion")
     if config.metadata_path is None and (
-        len(virus_sources | host_sources) != len(sources)
+        len(virus_sources | host_sources)
+        != len(sources) + references.get("preflight_exclusions", 0)
         or any(
             source.genome_id != source.sequence_id
             or source.topology != "linear"
@@ -2118,8 +2184,8 @@ def validate_bundle(root: Path | str) -> ValidationReport:
         genomes = _reconstruct_genomes(references, sources)
     except (TypeError, ValueError) as error:
         raise IntegrityError(f"Invalid source inventory metadata: {error}") from error
-    _validate_input_inventory_links(root_path, manifest, config, sources)
-    _validate_root_exclusions(root_path, manifest, references, sources, config.duplicate_policy)
+    excluded_inputs = _validate_root_exclusions(root_path, manifest, references, sources, config)
+    _validate_input_inventory_links(root_path, manifest, config, sources, excluded_inputs)
     split_counts: list[tuple[str, int, int]] = []
     primary_fasta_records = 0
     primary_truth_rows = 0
@@ -2135,6 +2201,7 @@ def validate_bundle(root: Path | str) -> ValidationReport:
         "source_sequence_authentication",
         "preflight_exclusions",
     ]
+    checks.extend(f"{label.value}_origin_selection" for label in Label if config.origins_for(label))
     for raw_kind, embedded in split_manifests.items():
         try:
             kind = SplitKind(str(raw_kind))

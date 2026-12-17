@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 
-from .config import DuplicatePolicy
+from .config import DuplicatePolicy, MissingMetadataPolicy
 from .errors import InputError
 from .fasta import read_fasta
 from .models import (
@@ -22,19 +22,16 @@ from .models import (
     deterministic_topology_agnostic_genome_hash,
     validate_stable_id,
 )
+from .origin import origin_reason, parse_origins
+from .taxonomy import (
+    CELLULAR_DOMAINS,
+    LINEAGE_FIELDS,
+    TAXONOMY_RANKS,
+    check_source_label,
+    normalize_taxonomy,
+)
 
 LOGGER = logging.getLogger(__name__)
-
-TAXONOMY_RANKS = (
-    "realm",
-    "kingdom",
-    "phylum",
-    "class",
-    "order",
-    "family",
-    "genus",
-    "species",
-)
 
 METADATA_REQUIRED_COLUMNS = ("sequence_id",)
 METADATA_RECOMMENDED_COLUMNS = (
@@ -44,12 +41,13 @@ METADATA_RECOMMENDED_COLUMNS = (
     "release_date",
     "topology",
     *TAXONOMY_RANKS,
+    *LINEAGE_FIELDS,
 )
 _METADATA_FIELDS = frozenset(
     (
         *METADATA_REQUIRED_COLUMNS,
         *METADATA_RECOMMENDED_COLUMNS,
-        *(f"tax_{rank}" for rank in TAXONOMY_RANKS),
+        *(f"tax_{key}" for key in (*TAXONOMY_RANKS, *LINEAGE_FIELDS)),
     )
 )
 
@@ -79,6 +77,8 @@ class ReferenceExclusion:
     source_sha256: str = ""
     accession_version: str | None = None
     release_date: date | None = None
+    source_taxonomy: tuple[tuple[str, str], ...] | None = None
+    source_paths: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,20 +121,6 @@ def _parse_release_date(raw: str, *, path: Path, line_number: int) -> date | Non
         raise InputError(
             f"{path}:{line_number}: release_date must use ISO YYYY-MM-DD, got {value!r}"
         ) from exc
-
-
-def _read_taxonomy(row: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
-    """Keep the supplied spelling while checking both names for each rank."""
-
-    taxonomy: list[tuple[str, str]] = []
-    for rank in TAXONOMY_RANKS:
-        primary = row.get(rank, "")
-        alias = row.get(f"tax_{rank}", "")
-        if primary and alias and primary.casefold() != alias.casefold():
-            raise ValueError(f"conflicting values for {rank} and tax_{rank}")
-        if primary or alias:
-            taxonomy.append((rank, primary or alias))
-    return tuple(taxonomy)
 
 
 def read_metadata(path: Path) -> dict[str, MetadataRecord]:
@@ -201,7 +187,13 @@ def read_metadata(path: Path) -> dict[str, MetadataRecord]:
                     )
                 extra = tuple(
                     sorted(
-                        (key, value) for key, value in row.items() if key not in _METADATA_FIELDS
+                        (key, value)
+                        for key, value in row.items()
+                        if key not in _METADATA_FIELDS
+                        and not (
+                            key in {"superkingdom", "tax_superkingdom"}
+                            and (not value or value.casefold() in CELLULAR_DOMAINS)
+                        )
                     )
                 )
                 accession_version = row.get("accession_version") or None
@@ -217,7 +209,7 @@ def read_metadata(path: Path) -> dict[str, MetadataRecord]:
                         accession_version=accession_version,
                         release_date=release_date,
                         topology=topology,
-                        taxonomy=_read_taxonomy(row),
+                        taxonomy=tuple(normalize_taxonomy(row).items()),
                         extra=extra,
                     )
                 except (TypeError, ValueError) as exc:
@@ -336,6 +328,10 @@ def _load_labeled_contigs(
             )
         if record.label is None:
             record = replace(record, label=label)
+        try:
+            check_source_label(label, dict(record.taxonomy), dict(record.extra))
+        except ValueError as exc:
+            raise InputError(f"Invalid origin for sequence {contig.sequence_id!r}: {exc}") from exc
         joined.append(
             (
                 replace(
@@ -423,18 +419,33 @@ def load_reference_catalog(
     *,
     metadata_path: Path | None = None,
     duplicate_policy: DuplicatePolicy = DuplicatePolicy.ERROR,
+    host_origins: tuple[str, ...] = (),
+    virus_origins: tuple[str, ...] = (),
+    missing_metadata: MissingMetadataPolicy = MissingMetadataPolicy.ERROR,
 ) -> ReferenceCatalog:
     """Load, group, and content-audit virus/host references.
 
     Identical or reverse-complement-equivalent content with contradictory
     labels is always fatal.  Same-class duplicate genomes either fail or are
-    deterministically removed according to ``duplicate_policy``.
+    deterministically removed according to ``duplicate_policy``. Origin selection
+    operates on intact genome groups after checking all members for conflicts.
     """
 
     try:
         duplicate_policy = DuplicatePolicy(duplicate_policy)
     except (TypeError, ValueError) as error:
         raise InputError("duplicate_policy must be 'error' or 'drop'") from error
+    try:
+        missing_metadata = MissingMetadataPolicy(missing_metadata)
+    except (TypeError, ValueError) as error:
+        raise InputError("missing_metadata must be 'error' or 'exclude'") from error
+    selectors = {
+        Label.HOST: parse_origins(host_origins, Label.HOST),
+        Label.VIRUS: parse_origins(virus_origins, Label.VIRUS),
+    }
+    for channel, criteria in selectors.items():
+        if criteria and metadata_path is None:
+            raise InputError(f"--{channel.value}-origin requires --metadata with source taxonomy")
     metadata = read_metadata(metadata_path) if metadata_path is not None else None
     virus_rows, virus_files = _load_labeled_contigs(virus_paths, Label.VIRUS, metadata)
     host_rows, host_files = _load_labeled_contigs(host_paths, Label.HOST, metadata)
@@ -542,19 +553,40 @@ def load_reference_catalog(
         representative = (
             _merge_same_class_duplicate_metadata(ordered) if len(ordered) > 1 else ordered[0]
         )
-        kept.append(representative)
+        reason = None
+        channel = representative.label
+        criteria = selectors[channel]
+        if criteria:
+            reason = origin_reason(dict(representative.metadata.taxonomy), criteria, channel)
+            if (
+                reason == f"missing_{channel.value}_origin"
+                and missing_metadata is MissingMetadataPolicy.ERROR
+            ):
+                raise InputError(
+                    f"{channel.value.capitalize()} genome {representative.genome_id!r} lacks the origin metadata "
+                    f"needed for {', '.join(criteria)}. Supply the missing taxonomy "
+                    "or use --missing-metadata exclude."
+                )
+        if reason is None:
+            kept.append(representative)
+        # A filtered group has no retained representative. Record each source
+        # with its own evidence instead of creating dangling duplicate links.
         exclusions.extend(
             ReferenceExclusion(
-                genome_id=duplicate.genome_id,
-                label=duplicate.label,
-                reason="same_class_content_duplicate",
-                duplicate_of=representative.genome_id,
-                source_sha256=duplicate.digest,
-                accession_version=duplicate.metadata.accession_version,
-                release_date=duplicate.metadata.release_date,
+                genome_id=member.genome_id,
+                label=member.label,
+                reason=reason or "same_class_content_duplicate",
+                duplicate_of=representative.genome_id if reason is None else None,
+                source_sha256=digest,
+                accession_version=member.metadata.accession_version,
+                release_date=member.metadata.release_date,
+                source_taxonomy=member.metadata.taxonomy if reason else None,
+                source_paths=tuple(
+                    sorted({c.source_path for c in member.contigs if c.source_path is not None})
+                ),
             )
-            for duplicate in ordered
-            if duplicate.genome_id != representative.genome_id
+            for member in ordered
+            if reason or member.genome_id != representative.genome_id
         )
     kept.sort(key=lambda genome: (genome.label.value, genome.genome_id))
     source_files = tuple(sorted(set(virus_files + host_files), key=lambda path: path.as_posix()))

@@ -127,12 +127,17 @@ chimera schema metadata
 | `accession_version` | Recommended stable accession including version, for example `NC_012345.2`. |
 | `release_date` | ISO `YYYY-MM-DD` first public release date. Required by temporal holdout unless missing records are explicitly excluded. |
 | `topology` | `linear` (default) or `circular`, declared independently for every FASTA record. |
-| `realm` … `species` | Canonical rank values used for provenance; the configured holdout rank is required for viral taxonomic-holdout records. |
+| `domain` | Cellular domain, for example `Bacteria`. Legacy cellular `superkingdom` is accepted. |
+| `realm` | Viral realm. The configured viral holdout rank is required for taxonomic holdout unless excluded. |
+| `kingdom`, `phylum`, `class`, `order`, `family`, `genus`, `species` | Scientific name at each supplied rank. Leave unassigned ranks blank. |
+| `clade` | One or more named clades in the source lineage, separated by semicolons. |
+| `taxid` | Source organism's NCBI TaxID as a positive decimal integer without leading zeros. |
+| `lineage_taxids` | All ancestor NCBI TaxIDs separated by semicolons. Requires `taxid`. |
 
 The full recommended header is:
 
 ```text
-sequence_id  genome_id  label  accession_version  release_date  topology  realm  kingdom  phylum  class  order  family  genus  species
+sequence_id  genome_id  label  accession_version  release_date  topology  realm  domain  kingdom  phylum  class  order  family  genus  species  clade  taxid  lineage_taxids
 ```
 
 The display above uses spaces for readability; the actual file must use tabs.
@@ -162,6 +167,100 @@ fields, and malformed quoting are errors.
 `release_date` is not collection date. NCBI describes Virus `releaseDate` as
 the first public release; record collection dates separately when they matter.
 Pin `accession.version`, because sequence updates increment the version.
+
+## Host and viral taxonomic origin
+
+Use `--host-origin FIELD=VALUE` for the non-viral references and
+`--virus-origin FIELD=VALUE` for the viral references. Each option selects
+the taxonomy of the corresponding source genome. Omitting one option keeps
+all eligible genomes for that label. A host filter cannot establish that a
+virus infects a particular host. The label `host` alone supplies no evidence
+that a reference is bacterial.
+
+For example, preview bacterial hosts in either of two phyla alongside viruses
+in one realm.
+
+```console
+chimera inspect --virus viruses.fna --host hosts.fna --metadata metadata.tsv \
+  --host-origin domain=Bacteria --host-origin phylum=Bacillota \
+  --host-origin phylum=Pseudomonadota --virus-origin realm=Duplodnaviria --json
+```
+
+Use the same flags with `generate` or `suite`. The equivalent TOML setting is
+
+```toml
+host_origins = ["domain=Bacteria", "phylum=Bacillota", "phylum=Pseudomonadota"]
+virus_origins = ["realm=Duplodnaviria"]
+```
+
+- **Ranks.** Use `domain` for cellular hosts and `realm` for viruses. Both
+  filters accept `kingdom`, `phylum`, `class`, `order`, `family`, `genus` and
+  `species`. Names match a complete trimmed value ignoring case.
+  Supply the exact name from one taxonomy release. CHIMERA does not resolve
+  synonyms. For older metadata, `superkingdom` values Bacteria, Archaea and
+  Eukaryota map to `domain` and must agree with it. An old `Viruses` value
+  stays in extra metadata on viral rows. NCBI classifies `Viruses` as the
+  [acellular root](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/taxonomy-updates/).
+  Leave the realm blank if the virus has no assigned realm. Many higher
+  ranks are optional under the [ICTV Code](https://ictv.global/about/code).
+- **Named clades.** A lineage can include several [clade nodes](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/taxonomy/).
+  With `Example group;Alpha branch` in the `clade` column, either
+  `--host-origin "clade=Example group"` or `--host-origin "clade=Alpha branch"`
+  matches. Only the names in the `clade` column participate. CHIMERA trims
+  and sorts these names ignoring case.
+- **A branch by NCBI ID.** Use `--host-origin taxid=2` to select the Bacteria
+  node and its descendants by ID. The same rule applies to `--virus-origin taxid=...`.
+  A match can come from the source `taxid`
+  or any member of `lineage_taxids`, including intermediate and unranked
+  nodes. Use root-to-parent order. CHIMERA accepts the source ID at the leaf
+  end and removes it. If the root ID is last or the source ID is first,
+  CHIMERA reverses the path before storing it. Repeated or empty list members
+  are errors in either list.
+- **Combining criteria.** A genome must match at least one requested value for
+  each field. Repeat a flag to list alternatives for a single field. Quote
+  values containing spaces. CLI selectors replace the TOML list for their
+  own label only.
+- **Unknown ancestry.** Supply complete lists or leave them blank. A truncated
+  nonempty list can falsely rule out membership. A nonmatching source TaxID
+  without ancestors leaves the result unknown, as does a missing requested
+  name. A known mismatch in another field is sufficient to exclude a genome.
+  Otherwise incomplete evidence stops the run by default. To discard unknown
+  genomes explicitly, use `--missing-metadata exclude`. This policy also applies
+  to missing split metadata.
+
+Selection applies to whole genomes after input checks and before splitting.
+All contigs in a selected group remain together. Generation requires at
+least two independent genomes per label. Taxonomic holdout needs at least
+two represented viral taxa at the holdout rank **after filtering**. If the
+selection covers one family, choose a rank with several represented taxa and
+update the holdout names, or use `generate` with another protocol. Prepare
+any external similarity table for the candidate and training groups after
+selection.
+
+### Prepare metadata from an NCBI snapshot
+
+1. For hosts, match the versioned assembly accession to `organism.taxId` in the
+   [NCBI assembly report](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/data-reports/genome-assembly/).
+   For viruses, match the versioned accession to `virus.taxId` in the
+   [NCBI Virus report](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/data-reports/virus/).
+   Store any `host.taxId` from that report separately as `isolation_host_taxid`.
+   For each grouped genome, copy its taxonomy to all contigs or segments.
+   Keep their individual `sequence_id` values and common `genome_id`.
+2. Archive a dated [taxonomy report](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/data-reports/taxonomy/)
+   and its checksum. In `taxonomy_report.jsonl`, look up the record by
+   `taxonomy.taxId`. Put that ID in `taxid`, each available
+   `taxonomy.classification.<rank>.name` in its rank column and all
+   `taxonomy.parents` IDs in `lineage_taxids`. The classification summary
+   alone omits intermediate nodes.
+3. If filtering by clade name, [include parent records](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/command-line/datasets/download/taxonomy/datasets_download_taxonomy_taxon/).
+   Collect `currentScientificName.name` for the source and ancestor nodes with
+   `rank` equal to `CLADE`. Join the names with semicolons. If some sources
+   lack named clades, selecting by ancestor TaxID can give better coverage.
+4. Record the source and snapshot in extra columns such as `taxonomy_source`
+   and `taxonomy_release`. Keep NCBI and [GTDB](https://gtdb.ecogenomic.org/faq)
+   rank names in separate analyses unless you have reconciled their
+   classifications. CHIMERA reads your prepared metadata offline and checks
+   consistency. It cannot verify the tree or the biological assignment.
 
 ## TOML configuration
 
@@ -225,9 +324,11 @@ rejected. Cutoff dates use calendar `YYYY-MM-DD` form.
 | `strand_mode` | `--strand` | `both` | `both` or `forward`. |
 | `max_ambiguous_fraction` | `--max-ambiguous-fraction` | `0.05` | Allowed non-ACGT fraction in each emitted fragment. |
 | `duplicate_policy` | `--duplicate-policy` | `error` | `error` or audited `drop`. |
-| `missing_metadata` | `--missing-metadata` | `error` | `error` or explicit per-protocol `exclude`. |
+| `host_origins` | `--host-origin` | `[]` | Repeatable host selection by `FIELD=VALUE`. Requires metadata when set. |
+| `virus_origins` | `--virus-origin` | `[]` | Repeatable viral selection by `FIELD=VALUE`. Requires metadata when set. |
+| `missing_metadata` | `--missing-metadata` | `error` | `error` or `exclude` during origin selection and per-protocol planning. |
 | `temporal_cutoff` | `--release-date-cutoff` | auto | Inclusive ISO date; auto mode selects a class-viable cutoff near the target fraction. |
-| `taxonomy_rank` | `--holdout-rank` | `family` | One supplied metadata rank name. |
+| `taxonomy_rank` | `--holdout-rank` | `family` | One supplied viral rank name. |
 | `holdout_taxa` | `--holdout-taxon` | stable auto | Explicit viral value(s); repeat flag. |
 | `auto_holdout_count` | `--auto-holdout-count` | `1` | Positive count when taxa are auto-selected. |
 | `similarity_table` | `--similarity-table` | built-in | Versioned external all-candidate-vs-train TSV. |
@@ -440,7 +541,10 @@ chimera inspect --virus viruses.fna --host hosts.fna --metadata metadata.tsv --j
 
 `--duplicate-policy drop` is also available for inspection. The human table
 prints `genome_id`, `label`, length, contig count, release date, and canonical
-SHA-256.
+SHA-256. With either origin filter it also shows the retained taxonomy. The
+filtered JSON inventory includes the normalized selectors and each excluded
+genome's ID and reason. Inspection allows fewer than two genomes per label so you can
+check a narrow selection before generating a bundle.
 
 Resolve the complete suite without output. This checks file availability and
 split plans. Sampling, fragment overlap checks and publication happen only

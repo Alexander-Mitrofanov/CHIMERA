@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 from .errors import ConfigurationError
+from .models import Label
+from .origin import parse_origins
+from .taxonomy import LINEAGE_FIELDS
 
 CONFIG_SCHEMA_VERSION = 1
 
@@ -77,7 +80,7 @@ class DuplicatePolicy(StrEnum):
 
 
 class MissingMetadataPolicy(StrEnum):
-    """Policy for records missing dates or taxonomy needed by a split."""
+    """Policy for missing dates or taxonomy needed by selection or a split."""
 
     ERROR = "error"
     EXCLUDE = "exclude"
@@ -257,6 +260,20 @@ def _parse_holdout_taxa(value: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item.strip() for item in values))
 
 
+def parse_taxonomy_rank(value: object) -> str:
+    """Keep host origins and lineage lists out of the viral rank holdout."""
+
+    if not isinstance(value, str) or not value or any(char.isspace() for char in value):
+        raise ConfigurationError("taxonomy_rank must be one non-empty field name")
+    rank = value.lower()
+    if rank == "domain" or rank in LINEAGE_FIELDS:
+        raise ConfigurationError(
+            f"taxonomy_rank {rank!r} is not a viral holdout rank. "
+            "Use --virus-origin for viral lineage selection or --host-origin for hosts."
+        )
+    return rank
+
+
 def _parse_similarity_bands(value: object) -> SimilarityBands:
     """Parse the optional similarity-band table without leaking ``TypeError``."""
 
@@ -323,6 +340,13 @@ class BenchmarkConfig:
     similarity_bands: SimilarityBands = field(default_factory=SimilarityBands)
     similarity_table: Path | None = None
     overwrite: bool = False
+    host_origins: tuple[str, ...] = ()
+    virus_origins: tuple[str, ...] = ()
+
+    def origins_for(self, label: Label) -> tuple[str, ...]:
+        """Return the selection applied to this reference channel before splitting."""
+
+        return self.virus_origins if label is Label.VIRUS else self.host_origins
 
     def __post_init__(self) -> None:
         for name in (
@@ -342,8 +366,7 @@ class BenchmarkConfig:
             _require_number(getattr(self, name), name)
         if not isinstance(self.overwrite, bool):
             raise ConfigurationError("overwrite must be a boolean")
-        if not isinstance(self.taxonomy_rank, str):
-            raise ConfigurationError("taxonomy_rank must be one non-empty field name")
+        object.__setattr__(self, "taxonomy_rank", parse_taxonomy_rank(self.taxonomy_rank))
         if not isinstance(self.similarity_bands, SimilarityBands):
             raise ConfigurationError("similarity_bands must be a SimilarityBands object")
         try:
@@ -358,6 +381,14 @@ class BenchmarkConfig:
             raise ConfigurationError("missing_metadata must be 'error' or 'exclude'") from exc
         object.__setattr__(self, "fragment_lengths", _parse_fragment_lengths(self.fragment_lengths))
         object.__setattr__(self, "holdout_taxa", _parse_holdout_taxa(self.holdout_taxa))
+        for label in Label:
+            criteria = parse_origins(self.origins_for(label), label)
+            field_name = f"{label.value}_origins"
+            object.__setattr__(self, field_name, criteria)
+            if criteria and self.metadata_path is None:
+                raise ConfigurationError(
+                    f"{field_name} (--{label.value}-origin) requires metadata_path (--metadata)"
+                )
         object.__setattr__(
             self, "temporal_cutoff", _parse_date(self.temporal_cutoff, "temporal_cutoff")
         )
@@ -384,8 +415,6 @@ class BenchmarkConfig:
             raise ConfigurationError("strand_mode must be 'both' or 'forward'")
         if not 0.0 <= self.max_ambiguous_fraction <= 1.0:
             raise ConfigurationError("max_ambiguous_fraction must be between 0 and 1")
-        if not self.taxonomy_rank or any(char.isspace() for char in self.taxonomy_rank):
-            raise ConfigurationError("taxonomy_rank must be one non-empty field name")
         if self.auto_holdout_count < 1:
             raise ConfigurationError("auto_holdout_count must be at least 1")
         if not 5 <= self.similarity_k <= 63 or self.similarity_k % 2 == 0:
@@ -400,8 +429,6 @@ class BenchmarkConfig:
             raise ConfigurationError(
                 "max_train_similarity must be at least the high similarity-band threshold"
             )
-        normalized_rank = self.taxonomy_rank.strip().lower()
-        object.__setattr__(self, "taxonomy_rank", normalized_rank)
         object.__setattr__(self, "fragment_lengths", tuple(sorted(self.fragment_lengths)))
 
     @classmethod

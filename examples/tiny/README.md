@@ -25,3 +25,28 @@ chimera validate examples/tiny/tiny-benchmark
 
 For a no-write preflight, add `--dry-run` to the `suite` command. Paths inside
 the TOML file are relative to that file, not to the shell's working directory.
+
+## Try host and viral selection
+
+Both hosts have `domain=Bacteria` and share the fictional clade `Example group`.
+Only `h_old` belongs to `Alphaexampleota`. Preview that phylum with
+
+```console
+chimera inspect --virus examples/tiny/viruses.fna --host examples/tiny/hosts.fna \
+  --metadata examples/tiny/metadata.tsv --host-origin phylum=Alphaexampleota --json
+```
+
+The inventory keeps both viruses and `h_old`. It lists `h_new` under
+`exclusions`. Add `--virus-origin "clade=Alpha lineage"` to keep only
+`v_alpha` on the viral side. Generation needs two independent genomes per
+label, so use the shared host clade and shared viral realm for the full suite.
+
+```console
+chimera suite --config examples/tiny/chimera.toml \
+  --host-origin domain=Bacteria --host-origin "clade=Example group" \
+  --virus-origin realm=Exampleviria \
+  --outdir benchmark-output
+chimera validate benchmark-output
+```
+
+These fictional organisms have no assigned NCBI TaxIDs.

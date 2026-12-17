@@ -243,6 +243,8 @@ def test_exclusion_metadata_and_resolved_config_rows_validate(tmp_path: Path) ->
             "split": "reference_preflight",
             "reason": "same_class_content_duplicate",
             "duplicate_of": "virus-primary",
+            "source_taxonomy": "",
+            "source_input_ids": json.dumps([f"sha256:{digest}"]),
             "source_sha256": digest,
         }
     )

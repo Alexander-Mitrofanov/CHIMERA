@@ -6,6 +6,20 @@ All notable user-visible changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Host and viral taxonomic origin
+
+- Select whole genomes with `--host-origin` and `--virus-origin` or TOML
+  `host_origins` and `virus_origins`. Preview the selection with `inspect`.
+  Viral taxonomic holdout runs on the selected viral pool.
+- Recognize `domain`, legacy cellular `superkingdom`, multiple named clades,
+  source TaxIDs and ancestor TaxIDs. These metadata fields now appear in
+  `taxonomy` and participate in consistency checks across contigs and duplicates.
+- Reject conflicting cellular and viral annotations, including those on
+  different contigs. Check the normalized selectors and missing-data policy.
+- Add `source_taxonomy` and `source_input_ids` to root `excluded.tsv`.
+  Check FASTA receipts by input label even when every genome in a file
+  was excluded. Per-protocol table headers stay unchanged.
+
 ### Benchmark integrity review
 
 - Reject ambiguous TOML overrides, unreadable input trees, conflicting

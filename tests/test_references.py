@@ -14,6 +14,8 @@ from chimera.references import (
     load_reference_catalog,
     read_metadata,
 )
+from chimera.schema_resources import SchemaValidationError, validate_instance
+from chimera.taxonomy import validate_taxonomy
 
 
 @pytest.mark.parametrize(
@@ -361,6 +363,160 @@ def test_metadata_aliases_accept_missing_and_case_variants(tmp_path):
     assert records["v1"].taxonomy == (("family", "Example"),)
     assert records["v2"].taxonomy == (("family", "Other"),)
     assert not records["v1"].extra
+
+
+def test_legacy_cellular_domains_keep_viral_classification_separate(tmp_path):
+    path = tmp_path / "metadata.tsv"
+    path.write_text(
+        "sequence_id\tsuperkingdom\ttax_superkingdom\ttax_domain\trealm\n"
+        "h1\tBacteria\tbacteria\t\t\n"
+        "h2\t\tArchaea\t\t\n"
+        "h3\tEukaryota\t\teukaryota\t\n"
+        "v\tViruses\t\t\tExampleRealm\n",
+        encoding="utf-8",
+    )
+    records = read_metadata(path)
+    assert records["h1"].taxonomy == (("domain", "Bacteria"),)
+    assert not records["h1"].extra
+    assert records["h2"].taxonomy == (("domain", "Archaea"),)
+    assert records["h3"].taxonomy == (("domain", "eukaryota"),)
+    assert records["v"].taxonomy == (("realm", "ExampleRealm"),)
+    assert dict(records["v"].extra) == {"superkingdom": "Viruses"}
+
+
+def test_grouped_host_lineage_normalizes_aliases_and_path_direction(tmp_path):
+    virus = write_fasta(tmp_path / "virus.fna", {"v": "ACGT"})
+    host = write_fasta(tmp_path / "host.fna", {"a": "ATAG", "b": "GGGT"})
+    metadata = tmp_path / "metadata.tsv"
+    metadata.write_text(
+        "sequence_id\tgenome_id\tdomain\tfamily\tclade\ttax_clade\ttaxid\tlineage_taxids\t"
+        "taxonomy_source\ttaxonomy_release\n"
+        "a\th\tBacteria\tOne;Family\tBeta ; Alpha 1\talpha 1;beta\t99\t99; 7;2;1\tTest\tV1\n"
+        "b\th\tbacteria\tOne;Family\t\tAlpha 1;Beta\t99\t1;2;7\tTest\tV1\n"
+        "v\tv\t\t\t\t\t\t\t\t\n",
+        encoding="utf-8",
+    )
+    catalog = load_reference_catalog((virus,), (host,), metadata_path=metadata)
+    info = catalog.by_id()["h"].metadata
+    assert dict(info.taxonomy) == {
+        "domain": "Bacteria",
+        "family": "One;Family",
+        "clade": "Alpha 1;Beta",
+        "taxid": "99",
+        "lineage_taxids": "1;2;7",
+    }
+    validate_taxonomy(dict(info.taxonomy))
+    assert dict(info.extra)["taxonomy_source"] == "Test"
+    assert dict(info.extra)["taxonomy_release"] == "V1"
+
+
+def test_source_taxid_alone_does_not_imply_ancestor_evidence(tmp_path):
+    path = tmp_path / "metadata.tsv"
+    path.write_text("sequence_id\ttax_taxid\ttax_lineage_taxids\nh\t99\t99\n", encoding="utf-8")
+    assert read_metadata(path)["h"].taxonomy == (("taxid", "99"),)
+
+
+@pytest.mark.parametrize(
+    ("source", "field", "value", "message"),
+    [
+        ("h2", "superkingdom", "Viruses", "host reference"),
+        ("h2", "tax_superkingdom", "Viruses", "host reference"),
+        ("h2", "realm", "Exampleviria", "viral realm"),
+        ("v1", "tax_domain", "Bacteria", "isolation_host_domain"),
+        ("v1", "realm", "Viruses", "acellular root"),
+    ],
+)
+def test_source_taxonomy_cannot_cross_labels_even_on_another_contig(
+    tmp_path, source, field, value, message
+):
+    virus = write_fasta(tmp_path / "virus.fna", {"v1": "ACGT"})
+    host = write_fasta(tmp_path / "host.fna", {"h1": "GGCT", "h2": "AACC"})
+    metadata = tmp_path / "metadata.tsv"
+    metadata.write_text(
+        f"sequence_id\tgenome_id\tdomain\t{field}\n"
+        "h1\th\tBacteria\t\n"
+        f"h2\th\t\t{value if source == 'h2' else ''}\n"
+        f"v1\tv\t\t{value if source == 'v1' else ''}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match=message):
+        load_reference_catalog(
+            (virus,), (host,), metadata_path=metadata, host_origins=("domain=Bacteria",)
+        )
+
+
+@pytest.mark.parametrize(
+    ("header", "values", "message"),
+    [
+        ("domain\tsuperkingdom", "Archaea\tBacteria", "conflicting values"),
+        ("domain\ttax_domain", "Archaea\tBacteria", "conflicting values"),
+        ("domain", "Viruses", "cellular domain"),
+        ("clade", "A; a", "unique"),
+        ("clade", "A; ;B", "non-empty"),
+        ("clade\ttax_clade", "A;B\tA", "conflicting values"),
+        ("taxid", "0", "positive decimal"),
+        ("taxid", "01", "positive decimal"),
+        ("taxid", "\u0661", "positive decimal"),
+        ("lineage_taxids", "1;2", "requires the source taxid"),
+        ("taxid\tlineage_taxids", "99\t1;2;2", "unique"),
+        ("taxid\tlineage_taxids", "99\t1;99;2", "opposite ends"),
+        ("taxid\tlineage_taxids", "99\t2;1;7", "opposite ends"),
+        ("taxid\tlineage_taxids", "99\t1;2;fish", "positive decimal"),
+    ],
+)
+def test_metadata_rejects_malformed_origins(tmp_path, header, values, message):
+    path = tmp_path / "metadata.tsv"
+    path.write_text(f"sequence_id\t{header}\nh\t{values}\n", encoding="utf-8")
+    with pytest.raises(InputError, match=rf"metadata.tsv:2: .*{message}"):
+        read_metadata(path)
+
+
+@pytest.mark.parametrize(
+    "taxonomy",
+    [
+        {"clade": "B;A"},
+        {"taxid": "99", "lineage_taxids": "1;2;99"},
+        {"domain": "Bacteria\nArchaea"},
+        {"superkingdom": "Bacteria"},
+        {"clade": ""},
+    ],
+)
+def test_bundle_taxonomy_requires_normalized_values(taxonomy):
+    with pytest.raises(ValueError):
+        validate_taxonomy(taxonomy)
+
+
+@pytest.mark.parametrize(
+    ("field", "first", "second"),
+    [
+        ("domain", "Bacteria", "Archaea"),
+        ("clade", "A;B", "A;C"),
+        ("taxid", "99", "98"),
+        ("taxid\tlineage_taxids", "99\t1;2", "99\t1;3"),
+    ],
+)
+def test_origin_conflicts_in_grouped_and_duplicate_hosts(tmp_path, field, first, second):
+    virus = write_fasta(tmp_path / "virus.fna", {"v": "ACGT"})
+    host = write_fasta(tmp_path / "host.fna", {"a": "ATAG", "b": "ATAG"})
+    metadata = tmp_path / "metadata.tsv"
+    empty = "\t" * (field.count("\t") + 1)
+    for group, message in (("ha", "inconsistent taxonomy"), ("hb", "conflicting taxonomy")):
+        metadata.write_text(
+            f"sequence_id\tgenome_id\t{field}\na\tha\t{first}\nb\t{group}\t{second}\nv\tv{empty}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(InputError, match=message):
+            load_reference_catalog(
+                (virus,), (host,), metadata_path=metadata, duplicate_policy=DuplicatePolicy.DROP
+            )
+
+
+def test_metadata_schema_validates_taxid_and_lineage_lists():
+    row = {"sequence_id": "h", "clade": "A; B", "taxid": "99", "lineage_taxids": "1; 2"}
+    validate_instance(row, "metadata-row")
+    for change in ({"taxid": ""}, {"taxid": "-1"}, {"clade": "A;;B"}, {"lineage_taxids": "1;"}):
+        with pytest.raises(SchemaValidationError):
+            validate_instance({**row, **change}, "metadata-row")
 
 
 def test_source_path_is_required_from_fasta_reader(monkeypatch):

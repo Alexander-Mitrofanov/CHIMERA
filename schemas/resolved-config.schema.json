@@ -70,6 +70,24 @@
     "max_ambiguous_fraction": {"type": "number", "minimum": 0, "maximum": 1},
     "duplicate_policy": {"enum": ["error", "drop"]},
     "missing_metadata": {"enum": ["error", "exclude"]},
+    "host_origins": {
+      "description": "Host genome selectors. Any value per field may match and every field must match.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^(?:(?:domain|kingdom|phylum|class|order|family|genus|species)=[^=\\x00-\\x1f]+|clade=[^=;\\x00-\\x1f]+|taxid=[1-9][0-9]*)$"
+      }
+    },
+    "virus_origins": {
+      "description": "Viral source genome selectors. Any value per field may match and every field must match.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^(?:(?:realm|kingdom|phylum|class|order|family|genus|species)=[^=\\x00-\\x1f]+|clade=[^=;\\x00-\\x1f]+|taxid=[1-9][0-9]*)$"
+      }
+    },
     "temporal_cutoff": {
       "oneOf": [
         {"type": "null"},
@@ -79,7 +97,8 @@
     "taxonomy_rank": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^[^\\s]+$"
+      "pattern": "^[^\\s]+$",
+      "not": {"enum": ["domain", "clade", "taxid", "lineage_taxids"]}
     },
     "holdout_taxa": {
       "type": "array",
@@ -113,6 +132,13 @@
       ]
     }
   },
+  "if": {
+    "anyOf": [
+      {"required": ["host_origins"], "properties": {"host_origins": {"minItems": 1}}},
+      {"required": ["virus_origins"], "properties": {"virus_origins": {"minItems": 1}}}
+    ]
+  },
+  "then": {"properties": {"metadata_path": {"type": "string"}}},
   "$defs": {
     "contentId": {
       "type": "string",

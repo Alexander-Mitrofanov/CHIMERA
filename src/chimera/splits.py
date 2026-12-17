@@ -22,7 +22,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TypeAlias, cast
 
-from .config import MissingMetadataPolicy, SimilarityBands, SplitKind
+from .config import MissingMetadataPolicy, SimilarityBands, SplitKind, parse_taxonomy_rank
 from .errors import ConfigurationError, InputError, IntegrityError, NonviableSplitError
 from .models import Genome, Label
 from .similarity import SimilarityHit, best_train_matches, read_similarity_table
@@ -784,9 +784,7 @@ def taxonomic_holdout(
 
     _validate_fraction(test_fraction)
     policy = _coerce_missing_policy(missing_metadata)
-    rank = taxonomy_rank.strip().lower()
-    if not rank or any(character.isspace() for character in rank):
-        raise ConfigurationError("taxonomy_rank must be one non-empty rank name")
+    rank = parse_taxonomy_rank(taxonomy_rank.strip())
     if type(auto_holdout_count) is not int or auto_holdout_count < 1:
         raise ConfigurationError("auto_holdout_count must be at least 1")
     requested = _normalize_requested_taxa(holdout_taxa)

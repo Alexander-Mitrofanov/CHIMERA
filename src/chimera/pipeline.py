@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -241,13 +242,18 @@ def _prepare(config: BenchmarkConfig) -> _PreparedBenchmark:
         config.host_paths,
         metadata_path=config.metadata_path,
         duplicate_policy=config.duplicate_policy,
+        host_origins=config.host_origins,
+        virus_origins=config.virus_origins,
+        missing_metadata=config.missing_metadata,
     )
     counts = Counter(genome.label for genome in catalog.genomes)
     for label in Label:
         if counts[label] < 2:
+            criteria = config.origins_for(label)
+            selection = f" and {label.value} selection ({', '.join(criteria)})" if criteria else ""
             raise ConfigurationError(
                 f"At least two independent {label.value} genomes are required; "
-                f"found {counts[label]} after integrity filtering"
+                f"found {counts[label]} after integrity filtering{selection}"
             )
     requested = max(config.fragment_lengths)
     for genome in catalog.genomes:
@@ -660,15 +666,22 @@ def _write_split(
     return manifest
 
 
-def _root_exclusion_rows(catalog: ReferenceCatalog) -> list[dict[str, object]]:
-    return [
-        {
+def _root_exclusion_rows(
+    catalog: ReferenceCatalog, input_digests: Mapping[Path, str]
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for exclusion in catalog.exclusions:
+        row: dict[str, object] = {
             "genome_id": exclusion.genome_id,
             "label": exclusion.label.value,
             "split": "reference_preflight",
             "reason": exclusion.reason,
             "duplicate_of": exclusion.duplicate_of or "",
             "source_sha256": exclusion.source_sha256,
+            "source_input_ids": json.dumps(
+                sorted(_content_identifier(input_digests[path]) for path in exclusion.source_paths),
+                separators=(",", ":"),
+            ),
             "source_accession_version": exclusion.accession_version or "",
             "release_date": exclusion.release_date.isoformat() if exclusion.release_date else "",
             "nearest_train_genome_id": "",
@@ -680,8 +693,15 @@ def _root_exclusion_rows(catalog: ReferenceCatalog) -> list[dict[str, object]]:
             "strict_gate_coverage": "",
             "strict_gate_method": "",
         }
-        for exclusion in catalog.exclusions
-    ]
+        if exclusion.source_taxonomy is not None:
+            row["source_taxonomy"] = json.dumps(
+                dict(exclusion.source_taxonomy),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        rows.append(row)
+    return rows
 
 
 def _report_markdown(
@@ -690,6 +710,7 @@ def _report_markdown(
     split_manifests: Mapping[str, Mapping[str, object]],
 ) -> str:
     counts = Counter(genome.label.value for genome in prepared.catalog.genomes)
+    removed = Counter(item.reason for item in prepared.catalog.exclusions)
     lines = [
         "# CHIMERA benchmark report",
         "",
@@ -700,8 +721,29 @@ def _report_markdown(
         "",
         f"Retained **{len(prepared.catalog.genomes)}** source genomes "
         f"({counts['virus']} virus, {counts['host']} host). "
-        f"Preflight removed **{len(prepared.catalog.exclusions)}** duplicate genomes.",
+        f"Preflight removed **{removed['same_class_content_duplicate']}** duplicate genomes.",
     ]
+    for label in Label:
+        criteria = config.origins_for(label)
+        if not criteria:
+            continue
+        name = "Host" if label is Label.HOST else "Viral"
+        mismatch = removed[f"{label.value}_origin_mismatch"]
+        missing = removed[f"missing_{label.value}_origin"]
+        lines.extend(
+            [
+                "",
+                f"### {name} origin selection",
+                "",
+                "Genomes must match every field. Alternatives within a field are combined with OR.",
+                "",
+                *(f"    {selector}" for selector in criteria),
+                "",
+                f"Excluded **{mismatch}** genomes outside the selection "
+                f"and **{missing}** with missing evidence. "
+                "See `excluded.tsv` for their supplied taxonomy.",
+            ]
+        )
     for warning in prepared.catalog.warnings:
         lines.extend(["", f"**Review input metadata.** {warning}"])
     lines.extend(
@@ -818,6 +860,13 @@ def generate_benchmark(config: BenchmarkConfig, *, dry_run: bool = False) -> Ben
         "protocols": [kind.value for kind in config.splits],
         "virus_genomes": sum(genome.label is Label.VIRUS for genome in prepared.catalog.genomes),
     }
+    if config.host_origins or config.virus_origins:
+        for label in Label:
+            if criteria := config.origins_for(label):
+                preflight_summary[f"{label.value}_origins"] = list(criteria)
+        preflight_summary["preflight_exclusions"] = dict(
+            Counter(item.reason for item in prepared.catalog.exclusions)
+        )
     if dry_run:
         preflight_summary["resolved_plans"] = {
             kind.value: {
@@ -874,8 +923,8 @@ def generate_benchmark(config: BenchmarkConfig, *, dry_run: bool = False) -> Ben
         write_fasta(source_contigs, staging / "source-sequences.fasta.gz")
         write_tsv(
             staging / "excluded.tsv",
-            _root_exclusion_rows(prepared.catalog),
-            EXCLUSION_COLUMNS,
+            _root_exclusion_rows(prepared.catalog, input_digests),
+            (*EXCLUSION_COLUMNS, "source_taxonomy", "source_input_ids"),
         )
         split_manifests: dict[str, Mapping[str, object]] = {}
         for kind in config.splits:

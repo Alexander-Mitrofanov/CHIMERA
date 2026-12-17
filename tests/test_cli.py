@@ -125,6 +125,25 @@ def test_suite_rejects_a_selected_protocol_subset_from_toml(tmp_path):
         _config_from_namespace(args)
 
 
+@pytest.mark.parametrize("command", ["generate", "suite"])
+def test_cli_host_origins_replace_toml_selection(command, tmp_path):
+    config = tmp_path / "origins.toml"
+    config.write_text(
+        '[benchmark]\nvirus_paths = ["v.fna"]\nhost_paths = ["h.fna"]\n'
+        'metadata_path = "metadata.tsv"\nhost_origins = ["domain=Archaea"]\n',
+        encoding="utf-8",
+    )
+    args = [command, "--config", str(config)]
+    assert _config_from_namespace(build_parser().parse_args(args)).host_origins == (
+        "domain=archaea",
+    )
+    args.extend(["--host-origin", "domain=Bacteria", "--host-origin", "clade=Example"])
+    assert _config_from_namespace(build_parser().parse_args(args)).host_origins == (
+        "clade=example",
+        "domain=bacteria",
+    )
+
+
 def test_suite_parser_rejects_generate_only_split_flag(capsys):
     with pytest.raises(SystemExit) as raised:
         build_parser().parse_args(["suite", "--split", "genome"])
@@ -137,6 +156,55 @@ def test_schema_command_is_machine_readable(capsys):
     header = capsys.readouterr().out.strip().split("\t")
     assert header[:2] == ["sequence_id", "genome_id"]
     assert "release_date" in header
+    assert {"domain", "realm", "taxid", "lineage_taxids", "clade"} <= set(header)
+
+
+@pytest.mark.parametrize("command", ["generate", "suite"])
+def test_virus_cli_overrides_only_its_own_channel(command, tmp_path):
+    config = tmp_path / "origins.toml"
+    config.write_text(
+        '[benchmark]\nvirus_paths = ["v.fna"]\nhost_paths = ["h.fna"]\n'
+        'metadata_path = "metadata.tsv"\nhost_origins = ["domain=Bacteria"]\n'
+        'virus_origins = ["realm=Other"]\n',
+        encoding="utf-8",
+    )
+    args = [command, "--config", str(config)]
+    parser = build_parser()
+    assert _config_from_namespace(parser.parse_args(args)).virus_origins == ("realm=other",)
+    args.extend(["--virus-origin", "family=Alpha", "--virus-origin", "family=Beta"])
+    resolved = _config_from_namespace(parser.parse_args(args))
+    assert resolved.host_origins == ("domain=bacteria",)
+    assert resolved.virus_origins == ("family=alpha", "family=beta")
+
+
+def test_inspect_viral_taxid_ignores_isolation_host_and_all_host_rows(tmp_path, capsys):
+    virus, host = write_inputs(tmp_path)
+    metadata = tmp_path / "metadata.tsv"
+    metadata.write_text(
+        "sequence_id\ttaxid\tlineage_taxids\tisolation_host_taxid\n"
+        "v1\t99001\t1;10239;99000\t99002\n"
+        "h1\t\t\t\n",
+        encoding="utf-8",
+    )
+    args = [
+        "inspect",
+        "--virus",
+        str(virus),
+        "--host",
+        str(host),
+        "--metadata",
+        str(metadata),
+        "--json",
+        "--virus-origin",
+    ]
+    assert main([*args, "taxid=99000"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["virus_origins"] == ["taxid=99000"]
+    assert {row["genome_id"] for row in output["references"]} == {"h1", "v1"}
+    assert main([*args, "taxid=99002"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert [row["genome_id"] for row in output["references"]] == ["h1"]
+    assert output["exclusions"] == [{"genome_id": "v1", "reason": "virus_origin_mismatch"}]
 
 
 def test_inspect_outputs_normalized_catalog(tmp_path, capsys):
@@ -166,6 +234,42 @@ def test_inspect_plain_text_contract(tmp_path, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "genome_id\tlabel\tlength_nt\tcontigs\trelease_date\tsha256"
     assert len(lines) == 3
+
+
+def test_inspect_previews_host_selection_and_exclusion_reasons(tmp_path, capsys):
+    virus, host = write_inputs(tmp_path)
+    with host.open("a", encoding="utf-8") as handle:
+        handle.write(">h2\nATGGAG\n>h3\nAGGGCA\n")
+    metadata = tmp_path / "metadata.tsv"
+    metadata.write_text(
+        "sequence_id\tdomain\nv1\t\nh1\tBacteria\nh2\tArchaea\nh3\t\n", encoding="utf-8"
+    )
+    args = [
+        "inspect",
+        "--virus",
+        str(virus),
+        "--host",
+        str(host),
+        "--host-origin",
+        "domain=Bacteria",
+    ]
+    assert main(args) == 2
+    args.extend(["--metadata", str(metadata)])
+    assert main(args) == 2
+    args.extend(["--missing-metadata", "exclude"])
+    assert main([*args, "--json"]) == 0
+    inventory = json.loads(capsys.readouterr().out)
+    assert inventory["host_origins"] == ["domain=bacteria"]
+    assert {row["genome_id"] for row in inventory["references"]} == {"h1", "v1"}
+    assert inventory["exclusions"] == [
+        {"genome_id": "h2", "reason": "host_origin_mismatch"},
+        {"genome_id": "h3", "reason": "missing_host_origin"},
+    ]
+    assert main(args) == 0
+    header, *rows = capsys.readouterr().out.splitlines()
+    assert header.endswith("\ttaxonomy")
+    host_row = next(row for row in rows if row.startswith("h1\t"))
+    assert json.loads(host_row.split("\t")[-1]) == {"domain": "Bacteria"}
 
 
 @pytest.mark.parametrize(

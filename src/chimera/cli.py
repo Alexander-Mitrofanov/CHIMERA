@@ -13,6 +13,7 @@ from typing import Any, NoReturn
 from . import __version__
 from .config import BenchmarkConfig, load_toml_mapping
 from .errors import ChimeraError, ConfigurationError, IntegrityError
+from .models import Label
 
 LOGGER = logging.getLogger("chimera")
 
@@ -57,6 +58,29 @@ def _positive_int(value: str) -> int:
     return result
 
 
+def _add_selection_arguments(parser: argparse.ArgumentParser) -> None:
+    selection = parser.add_argument_group("reference selection")
+    for label, example in (("host", "domain=Bacteria"), ("virus", "realm=Exampleviria")):
+        selection.add_argument(
+            f"--{label}-origin",
+            dest=f"{label}_origins",
+            action="append",
+            metavar="FIELD=VALUE",
+            default=argparse.SUPPRESS,
+            help=(
+                f"Select {label} genomes by rank (e.g. {example}), clade name or source/"
+                "ancestor NCBI taxid. Repeat for alternatives within a field. "
+                "Different fields must all match. Requires --metadata."
+            ),
+        )
+    selection.add_argument(
+        "--missing-metadata",
+        choices=("error", "exclude"),
+        default=argparse.SUPPRESS,
+        help="Fail or exclude genomes missing required origin or split metadata.",
+    )
+
+
 def _add_generation_arguments(
     parser: argparse.ArgumentParser, *, allow_split_selection: bool
 ) -> None:
@@ -93,6 +117,7 @@ def _add_generation_arguments(
         metavar="TOML",
         help="TOML configuration; explicit flags override its values.",
     )
+    _add_selection_arguments(parser)
 
     output_group = parser.add_argument_group("output and reproducibility")
     output_group.add_argument(
@@ -153,7 +178,7 @@ def _add_generation_arguments(
         dest="taxonomy_rank",
         metavar="RANK",
         default=argparse.SUPPRESS,
-        help="Taxonomic rank to exclude from training (default: family).",
+        help="Viral taxonomic rank to exclude from training (default: family).",
     )
     protocol_group.add_argument(
         "--holdout-taxon",
@@ -168,12 +193,6 @@ def _add_generation_arguments(
         type=_positive_int,
         default=argparse.SUPPRESS,
         help="Number of viral taxa to auto-hold out (default: 1).",
-    )
-    protocol_group.add_argument(
-        "--missing-metadata",
-        choices=("error", "exclude"),
-        default=argparse.SUPPRESS,
-        help="Fail or explicitly exclude records lacking required split metadata.",
     )
 
     fragment_group = parser.add_argument_group("fragment generation")
@@ -326,6 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--metadata", dest="metadata_path", type=_path)
     inspect.add_argument("--duplicate-policy", choices=("error", "drop"), default="error")
     inspect.add_argument("--json", action="store_true")
+    _add_selection_arguments(inspect)
 
     from .schema_resources import JSON_SCHEMA_NAMES
 
@@ -419,25 +439,44 @@ def _run_validate(args: argparse.Namespace) -> int:
 
 
 def _run_inspect(args: argparse.Namespace) -> int:
-    from .config import DuplicatePolicy
+    from .config import DuplicatePolicy, MissingMetadataPolicy
+    from .origin import parse_origins
     from .output import reference_rows
     from .references import load_reference_catalog
 
+    host_origins = parse_origins(getattr(args, "host_origins", ()), Label.HOST)
+    virus_origins = parse_origins(getattr(args, "virus_origins", ()), Label.VIRUS)
+    filtered = bool(host_origins or virus_origins)
     catalog = load_reference_catalog(
         tuple(path.resolve() for path in args.virus_paths),
         tuple(path.resolve() for path in args.host_paths),
         metadata_path=args.metadata_path.resolve() if args.metadata_path else None,
         duplicate_policy=DuplicatePolicy(args.duplicate_policy),
+        host_origins=host_origins,
+        virus_origins=virus_origins,
+        missing_metadata=MissingMetadataPolicy(getattr(args, "missing_metadata", "error")),
     )
     rows = reference_rows(catalog.genomes)
     if args.json:
-        print(json.dumps({"references": rows}, indent=2, sort_keys=True))
+        inventory: dict[str, object] = {"references": rows}
+        if host_origins:
+            inventory["host_origins"] = host_origins
+        if virus_origins:
+            inventory["virus_origins"] = virus_origins
+        if filtered:
+            inventory["exclusions"] = [
+                {"genome_id": exclusion.genome_id, "reason": exclusion.reason}
+                for exclusion in catalog.exclusions
+            ]
+        print(json.dumps(inventory, indent=2, sort_keys=True))
     else:
-        print("genome_id\tlabel\tlength_nt\tcontigs\trelease_date\tsha256")
+        header = "genome_id\tlabel\tlength_nt\tcontigs\trelease_date\tsha256"
+        print(header + ("\ttaxonomy" if filtered else ""))
         for row in rows:
+            taxonomy = f"\t{row['taxonomy']}" if filtered else ""
             print(
                 f"{row['genome_id']}\t{row['label']}\t{row['length_nt']}\t"
-                f"{row['contig_count']}\t{row['release_date']}\t{row['sha256']}"
+                f"{row['contig_count']}\t{row['release_date']}\t{row['sha256']}{taxonomy}"
             )
     return 0
 
