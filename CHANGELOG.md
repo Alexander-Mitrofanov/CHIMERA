@@ -6,6 +6,20 @@ All notable user-visible changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-12-18
+
+### Configurable origin panel
+
+- Choose read lengths for `chimera origin-panel` by repeating
+  `--fragment-length`. Set `--fragments-per-genome` to the exact number of
+  reads to export from each selected genome across all requested lengths.
+  The candidate bundle can contain additional draws for deduplication.
+- Control sampling with `--seed`, `--strand` and `--max-ambiguous-fraction`.
+  Set the test proportion with `--test-fraction` and optionally specify the
+  panel's genome holdout explicitly with `--split genome`.
+- The default panel still exports 36,000 reads from 120 genomes. Each genome
+  contributes 100 reads at each of 150, 250 and 500 nt.
+
 ## [1.1.0] — 2026-12-17
 
 ### Host and viral taxonomic origin
@@ -163,6 +177,7 @@ purpose-first end-user documentation.
   correctness of user-supplied labels, dates, taxonomy, or model pretraining
   provenance.
 
-[Unreleased]: https://github.com/Alexander-Mitrofanov/CHIMERA/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/Alexander-Mitrofanov/CHIMERA/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Alexander-Mitrofanov/CHIMERA/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Alexander-Mitrofanov/CHIMERA/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Alexander-Mitrofanov/CHIMERA/tree/v1.0.0

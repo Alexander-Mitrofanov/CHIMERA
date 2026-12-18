@@ -1,9 +1,10 @@
 # Datasheet for CHIMERA-generated benchmark datasets
 
 This document is the project-level datasheet template for bundle schema
-`urn:chimera:benchmark-bundle:1`. It describes what CHIMERA generates and the
-bundled tiny fixture. A research release must copy this file into its deposited
-dataset and replace every bracketed field with dataset-specific facts.
+`urn:chimera:benchmark-bundle:1`. It describes what CHIMERA generates, the
+bundled origin panel and the tiny synthetic fixture. A research release must
+copy this file into its deposited dataset and replace every bracketed field
+with dataset-specific facts.
 
 The structure is informed by *Datasheets for Datasets*
 ([DOI 10.1145/3458723](https://doi.org/10.1145/3458723)); inclusion here does
@@ -16,7 +17,7 @@ not imply review or endorsement by that work's authors.
 - **Persistent identifier:** [dataset DOI/handle; do not insert the CHIMERA
   software URL or a methods-paper DOI]
 - **Bundle schema:** `urn:chimera:benchmark-bundle:1`
-- **CHIMERA version:** [for example `1.1.0`]
+- **CHIMERA version:** [for example `1.2.0`]
 - **Creators and affiliations:** [names/ORCIDs/roles]
 - **Maintainer:** [durable contact or repository]
 - **Release date:** [YYYY-MM-DD]
@@ -25,7 +26,7 @@ not imply review or endorsement by that work's authors.
   URLs/API commands, and persistent identifiers]
 - **Software citation:** See `CITATION.cff`; cite software separately.
 
-CHIMERA 1.1.0 has no asserted project DOI. Each published bundle should receive
+CHIMERA 1.2.0 has no asserted project DOI. Each published bundle should receive
 its own persistent identifier where possible.
 
 ## Motivation
@@ -94,9 +95,11 @@ source genome are biologically dependent.
 
 ## Data sources and acquisition
 
-CHIMERA performs no download. Bundle creators supply all FASTA and metadata and
-are responsible for accuracy, consent/access, licensing, and snapshot
-provenance. Document for every upstream collection:
+CHIMERA runs offline. Users supply FASTA and metadata for custom datasets.
+The [bundled origin panel](src/chimera/data/origin-panel/README.md) includes
+reference windows, taxonomy and source attribution. Bundle creators are
+responsible for accuracy, consent/access, licensing and snapshot provenance.
+Document the following for every upstream collection.
 
 - database/provider and release or immutable snapshot;
 - retrieval date, exact query/API/command, and raw file hash;
@@ -353,6 +356,17 @@ Never mutate a deposited bundle in place. A reference, metadata, similarity
 table, configuration, algorithm, or correction change produces a new dataset
 version, new checksums, and updated datasheet/changelog. Link versions and
 sources using accurate persistent-identifier relations.
+
+## Bundled origin panel
+
+`chimera origin-panel` uses windows from 60 bacterial and 60 phage genomes.
+The default export has 36,000 reads, with 100 reads per genome at each of
+150, 250 and 500 nt. For a customized panel, record the selected origins,
+lengths, final number of reads per genome across lengths and sampling settings.
+Report exported read counts separately from the candidate bundle counts.
+The pooled FASTAs include both genome partitions for evaluating a fixed
+classifier. For model tuning, separate the test genomes at every length
+before inspecting performance.
 
 ## Tiny fixture declaration
 

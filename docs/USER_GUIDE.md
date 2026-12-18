@@ -1,6 +1,6 @@
 # CHIMERA user guide
 
-This guide covers the command-line interface for CHIMERA 1.1.0. Run
+This guide covers the command-line interface for CHIMERA 1.2.0. Run
 `chimera COMMAND --help` for the installed version's authoritative flag list.
 
 ## Installation
@@ -9,7 +9,7 @@ CHIMERA supports Python 3.11–3.14. Install the current version from the GitHub
 repository into an isolated environment:
 
 ```console
-git clone https://github.com/Alexander-Mitrofanov/CHIMERA.git
+git clone --branch v1.2.0 https://github.com/Alexander-Mitrofanov/CHIMERA.git
 cd CHIMERA
 python -m venv .venv
 . .venv/bin/activate
@@ -33,26 +33,65 @@ exact dependency reproduction is required.
 
 ## Origin panel
 
-Run [the six-group command](../README.md#reproduce-the-bacterial-and-phage-origin-panel)
-or use `chimera origin-panel` with no filters to select all bundled references.
-The installed wheel requires no additional downloads. Repeated values of a
-field are alternatives. Different fields must all match. To keep just two groups,
-run `chimera origin-panel --host-origin phylum=Bacillota --virus-origin family=Kyanoviridae --outdir two-groups`.
-Use a new directory each time. At least two genomes per class must remain.
-Use `generate` for custom inputs, lengths or split parameters.
+Use [the six-group command](../README.md#reproduce-the-bacterial-and-phage-origin-panel)
+for 12,000 reads at 250 nt. Running `chimera origin-panel` with no arguments
+reproduces the original 36,000 reads at 150, 250 and 500 nt. Each source
+genome contributes 100 distinct reads per length by default.
 
-The [source inventory](../src/chimera/data/origin-panel/README.md) describes the
-reference versions, taxonomy releases, sampling windows and attribution. CHIMERA
-uses both strands, zero ambiguous bases, seed 201 and a 50% genome holdout.
-The seed was the first from 42 upward to place ten species per full-panel
-group in each partition. A filtered subset can have different proportions.
+The installed wheel includes [versioned reference windows and taxonomy](../src/chimera/data/origin-panel/README.md).
+The command runs offline. Omit a selector to keep all sources of that class.
+Repeated values of a field are alternatives. Different fields must all
+match. Each class must retain at least two genomes. For example, the
+following command selects 20 bacterial genomes and 20 phage genomes, then
+exports 25 reads of each length per genome, for 2,000 reads in total.
 
-The output includes the validated candidate `bundle/`, `audit.json`,
-`composition_qc.csv` and checksums. From 110 candidates per genome and
-length, the export retains the first 100 distinct sequences, treating reverse
-complements as equivalent. It orders draws and the final FASTAs by the
-SHA-256 of `export:42:` followed by the fragment ID. Shared reads from
-different genomes of the same class are retained.
+```bash
+chimera origin-panel --host-origin phylum=Bacillota --virus-origin family=Kyanoviridae \
+  --fragment-length 100 --fragment-length 300 --fragments-per-genome 50 \
+  --strand forward --seed 42 --test-fraction 0.25 --outdir two-groups
+```
+
+| Panel option | Default | Effect |
+|---|---|---|
+| `--fragment-length NT` | 150, 250, 500 | Replace the defaults. Repeat with distinct positive lengths up to 2,000 nt. |
+| `--fragments-per-genome N` | 100 per requested length | Export exactly N reads per genome in total. Supply at least one per length. |
+| `--seed` | 201 | Set the reproducible sampling and partition seed. |
+| `--strand` | `both` | Sample both orientations or restrict to `forward`. |
+| `--max-ambiguous-fraction` | 0 | Maximum fraction of non-ACGT symbols in a read, between 0 and 1 inclusive. |
+| `--split` | `genome` | All reads from a genome stay in one partition. Use `generate` for other protocols or custom FASTAs. |
+| `--test-fraction` | 0.5 | Target fraction of source genomes assigned to test within each class, strictly between 0 and 1. |
+| `--duplicate-policy` | `error` | Handle duplicate source genomes with `error` or `drop`. Read deduplication always applies. |
+| `--outdir` | `origin-bias` | Choose a new directory. Existing data are never overwritten. |
+
+Counts are divided evenly among lengths. If the total does not divide
+evenly, seeded allocation assigns one additional read to some lengths for
+each genome. The order of the length flags does not affect the result.
+For example, five reads over two lengths yield two of one and three of the
+other. A genome's 20 separate window records are each 2,000 nt long.
+At 2,000 nt, at most 20 distinct reads are possible. Repeated content and
+ambiguity filtering can reduce this number.
+
+Seed 201 was the first from 42 upward to place ten species per group in
+each half of the full default panel. Other filters, seeds or fractions can
+change the balance. Check `composition_qc.csv` for realized counts. The
+test fraction affects assignment, while both partitions contribute to the
+pooled exported read counts.
+
+### Read counts and provenance
+
+`panel-config.json` records the final count requested per genome, normalized
+settings and extra draws. The validated `bundle/resolved-config.json` records
+the larger number of candidate draws used to obtain distinct reads. Use
+`audit.json` for observed counts and the root checksum file to check the export.
+
+Each length initially receives extra draws equal to 10% of the average
+per-length quota, rounded up. If any genome has too few distinct reads,
+CHIMERA retries with four times as many extra draws, retaining the seed
+and allocation. After four retries it reports the shortage and leaves no
+partial panel. Reverse complements count as duplicates within each genome
+and length. The export orders candidates and the final FASTAs by the
+SHA-256 of `export:42:` followed by the seeded fragment ID. It retains
+shared reads from different genomes of the same class.
 
 The pooled `reads/<length>.fasta` and `truth/<length>.csv` evaluate an
 already fixed classifier. Join predictions by `sequence_id`. The label is

@@ -60,7 +60,11 @@ def _positive_int(value: str) -> int:
 
 def _add_selection_arguments(parser: argparse.ArgumentParser, *, bundled: bool = False) -> None:
     selection = parser.add_argument_group("reference selection")
-    source = "Uses the included taxonomy." if bundled else "Requires --metadata."
+    source = (
+        "Uses the bundled ranks. The panel has no clades or ancestor TaxIDs."
+        if bundled
+        else "Supports clades and source or ancestor NCBI TaxIDs. Requires --metadata."
+    )
     for label, example in (("host", "phylum=Bacillota"), ("virus", "family=Kyanoviridae")):
         selection.add_argument(
             f"--{label}-origin",
@@ -69,8 +73,8 @@ def _add_selection_arguments(parser: argparse.ArgumentParser, *, bundled: bool =
             metavar="FIELD=VALUE",
             default=argparse.SUPPRESS,
             help=(
-                f"Select {label} genomes by rank (e.g. {example}), clade name or source/"
-                "ancestor NCBI taxid. Repeat for alternatives within a field. "
+                f"Select {label} genomes by rank (e.g. {example}). "
+                "Repeat for alternatives within a field. "
                 f"Different fields must all match. {source}"
             ),
         )
@@ -79,6 +83,66 @@ def _add_selection_arguments(parser: argparse.ArgumentParser, *, bundled: bool =
         choices=("error", "exclude"),
         default=argparse.SUPPRESS,
         help="Fail or exclude genomes missing required origin or split metadata.",
+    )
+
+
+def _add_sampling_arguments(parser: argparse.ArgumentParser, *, panel: bool = False) -> None:
+    """Share flag names, converters, and choices while preserving TOML overrides."""
+    fragment_group = parser.add_argument_group("fragment sampling and partitioning")
+    fragment_group.add_argument(
+        "--fragment-length",
+        dest="fragment_lengths",
+        action="append",
+        type=_positive_int,
+        metavar="NT",
+        default=argparse.SUPPRESS,
+        help="Read length in nt, up to 2000. Repeat for multiple lengths (default: 150, 250, 500)."
+        if panel
+        else "Exact fragment length in nucleotides; repeat (default: 500).",
+    )
+    fragment_group.add_argument(
+        "--fragments-per-genome",
+        type=_positive_int,
+        metavar="N",
+        default=argparse.SUPPRESS,
+        help="Final reads per genome, shared across all lengths (default: 100 per length)."
+        if panel
+        else "Total fragments emitted per source genome (default: 100).",
+    )
+    fragment_group.add_argument(
+        "--strand",
+        dest="strand_mode",
+        choices=("both", "forward"),
+        default=argparse.SUPPRESS,
+        help="Sample both orientations or forward only (default: both).",
+    )
+    fragment_group.add_argument(
+        "--max-ambiguous-fraction",
+        type=_fraction,
+        metavar="FRACTION",
+        default=argparse.SUPPRESS,
+        help=f"Maximum non-ACGT fraction in an emitted fragment (default: {0.0 if panel else 0.05}).",
+    )
+    fragment_group.add_argument(
+        "--duplicate-policy",
+        choices=("error", "drop"),
+        default=argparse.SUPPRESS,
+        help="Same-class genome-content duplicate policy (default: error).",
+    )
+
+    fragment_group.add_argument(
+        "--seed",
+        type=int,
+        default=argparse.SUPPRESS,
+        help=f"Master deterministic seed (default: {201 if panel else 42}).",
+    )
+    fragment_group.add_argument(
+        "--test-fraction",
+        type=_fraction,
+        default=argparse.SUPPRESS,
+        help="Target fraction of genomes assigned to test (default: 0.5)."
+        if panel
+        else "Target genome/fragment test fraction (default: 0.20).",
     )
 
 
@@ -130,12 +194,6 @@ def _add_generation_arguments(
         help="New benchmark-bundle directory (default: benchmark-output).",
     )
     output_group.add_argument(
-        "--seed",
-        type=int,
-        default=argparse.SUPPRESS,
-        help="Master deterministic seed (default: 42).",
-    )
-    output_group.add_argument(
         "--force",
         dest="overwrite",
         action="store_true",
@@ -161,12 +219,6 @@ def _add_generation_arguments(
                 "repeat or comma-separate (default: all)."
             ),
         )
-    protocol_group.add_argument(
-        "--test-fraction",
-        type=_fraction,
-        default=argparse.SUPPRESS,
-        help="Target genome/fragment test fraction (default: 0.20).",
-    )
     protocol_group.add_argument(
         "--release-date-cutoff",
         dest="temporal_cutoff",
@@ -196,43 +248,7 @@ def _add_generation_arguments(
         help="Number of viral taxa to auto-hold out (default: 1).",
     )
 
-    fragment_group = parser.add_argument_group("fragment generation")
-    fragment_group.add_argument(
-        "--fragment-length",
-        dest="fragment_lengths",
-        action="append",
-        type=_positive_int,
-        metavar="NT",
-        default=argparse.SUPPRESS,
-        help="Exact fragment length in nucleotides; repeat (default: 500).",
-    )
-    fragment_group.add_argument(
-        "--fragments-per-genome",
-        type=_positive_int,
-        metavar="N",
-        default=argparse.SUPPRESS,
-        help="Total fragments emitted per source genome (default: 100).",
-    )
-    fragment_group.add_argument(
-        "--strand",
-        dest="strand_mode",
-        choices=("both", "forward"),
-        default=argparse.SUPPRESS,
-        help="Sample both orientations or forward only (default: both).",
-    )
-    fragment_group.add_argument(
-        "--max-ambiguous-fraction",
-        type=_fraction,
-        metavar="FRACTION",
-        default=argparse.SUPPRESS,
-        help="Maximum non-ACGT fraction in an emitted fragment (default: 0.05).",
-    )
-    fragment_group.add_argument(
-        "--duplicate-policy",
-        choices=("error", "drop"),
-        default=argparse.SUPPRESS,
-        help="Same-class genome-content duplicate policy (default: error).",
-    )
+    _add_sampling_arguments(parser)
 
     similarity_group = parser.add_argument_group("similarity protocol")
     similarity_group.add_argument(
@@ -330,7 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
         "origin-panel",
         help="Generate the bundled bacterial and phage read comparison by origin.",
         description=(
-            "Sample 100 distinct reads of each length (150, 250 and 500 nt) per selected "
+            "Sample distinct reads per genome and length for each selected "
             "source from the included reference windows. Both genome partitions are pooled "
             "for evaluation of an already fixed classifier."
         ),
@@ -342,7 +358,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="New directory for reads, truth and the benchmark bundle (default: origin-bias).",
     )
+    panel.add_argument(
+        "--split",
+        choices=("genome",),
+        default="genome",
+        help="Keep all reads from each genome in the same partition (default: genome).",
+    )
     _add_selection_arguments(panel, bundled=True)
+    _add_sampling_arguments(panel, panel=True)
 
     validate = subparsers.add_parser(
         "validate", help="Independently validate a generated benchmark bundle."
@@ -446,6 +469,29 @@ def _run_generate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_panel(args: argparse.Namespace) -> int:
+    from .config import DuplicatePolicy, MissingMetadataPolicy
+    from .panel import generate_origin_panel
+
+    count = generate_origin_panel(
+        args.outdir,
+        host_origins=tuple(getattr(args, "host_origins", ())),
+        virus_origins=tuple(getattr(args, "virus_origins", ())),
+        missing_metadata=MissingMetadataPolicy(getattr(args, "missing_metadata", "error")),
+        duplicate_policy=DuplicatePolicy(getattr(args, "duplicate_policy", "error")),
+        fragment_lengths=tuple(args.fragment_lengths)
+        if hasattr(args, "fragment_lengths")
+        else None,
+        fragments_per_genome=getattr(args, "fragments_per_genome", None),
+        seed=getattr(args, "seed", 201),
+        test_fraction=getattr(args, "test_fraction", 0.5),
+        strand_mode=getattr(args, "strand_mode", "both"),
+        max_ambiguous_fraction=getattr(args, "max_ambiguous_fraction", 0.0),
+    )
+    print(json.dumps({"output_dir": str(args.outdir.absolute()), "reads": count}))
+    return 0
+
+
 def _run_validate(args: argparse.Namespace) -> int:
     from .validation import validate_bundle
 
@@ -529,17 +575,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command in {"suite", "generate"}:
             return _run_generate(args)
         if args.command == "origin-panel":
-            from .config import MissingMetadataPolicy
-            from .panel import generate_origin_panel
-
-            count = generate_origin_panel(
-                args.outdir,
-                host_origins=tuple(getattr(args, "host_origins", ())),
-                virus_origins=tuple(getattr(args, "virus_origins", ())),
-                missing_metadata=MissingMetadataPolicy(getattr(args, "missing_metadata", "error")),
-            )
-            print(json.dumps({"output_dir": str(args.outdir.absolute()), "reads": count}))
-            return 0
+            return _run_panel(args)
         if args.command == "validate":
             return _run_validate(args)
         if args.command == "inspect":

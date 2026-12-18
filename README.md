@@ -38,7 +38,7 @@ CHIMERA supports Python 3.11–3.14. Install the current version from this
 repository in an isolated environment:
 
 ```console
-git clone --branch v1.1.0 https://github.com/Alexander-Mitrofanov/CHIMERA.git
+git clone --branch v1.2.0 https://github.com/Alexander-Mitrofanov/CHIMERA.git
 cd CHIMERA
 python -m venv .venv
 . .venv/bin/activate
@@ -50,15 +50,20 @@ chimera --version
 ## Reproduce the bacterial and phage origin panel
 
 The wheel includes [reference windows and source metadata](src/chimera/data/origin-panel/README.md)
-from 120 distinct species. This command produces 36,000 reads, with 20
-species per bacterial phylum or phage family and 100 reads per species at
-each of 150, 250 and 500 nt.
+from 120 distinct species. This command produces **12,000 reads of 250 nt**,
+with 20 species per bacterial phylum or phage family and 100 reads per species.
 
 ```bash
 chimera origin-panel \
-  --host-origin phylum=Actinomycetota --host-origin phylum=Bacillota \
-  --host-origin phylum=Pseudomonadota --virus-origin family=Casidaviridae \
-  --virus-origin family=Kyanoviridae --virus-origin family=Stanwilliamsviridae \
+  --host-origin phylum=Actinomycetota \
+  --host-origin phylum=Bacillota \
+  --host-origin phylum=Pseudomonadota \
+  --virus-origin family=Casidaviridae \
+  --virus-origin family=Kyanoviridae \
+  --virus-origin family=Stanwilliamsviridae \
+  --fragment-length 250 --fragments-per-genome 100 \
+  --seed 201 --strand both --split genome --test-fraction 0.5 \
+  --max-ambiguous-fraction 0 \
   --outdir origin-bias
 ```
 
@@ -66,6 +71,16 @@ Use `origin-bias/reads/250.fasta` as classifier input and
 `origin-bias/truth/250.csv` for scoring. The FASTA files pool both genome
 partitions for a **fixed classifier**. If tuning, keep the `test` source
 genomes separate at every length. See the [panel protocol](docs/USER_GUIDE.md#origin-panel).
+
+**`--fragments-per-genome` sets the final total per genome across all requested
+lengths.** Repeat `--fragment-length` to include multiple lengths. Omitting
+the count keeps 100 reads per genome at each length. To reproduce the original
+36,000-read panel with all six groups, run the following in a fresh directory.
+
+```bash
+chimera origin-panel --fragment-length 150 --fragment-length 250 \
+  --fragment-length 500 --fragments-per-genome 300 --outdir origin-bias-full
+```
 
 ## Try the synthetic example
 
